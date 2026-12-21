@@ -2013,6 +2013,46 @@ export interface ChatBridge {
   updated_at?: string;
 }
 
+// ---- People OSINT (public-account exposure check) ----
+export interface OsintSubject {
+  name?: string;
+  email?: string;
+  usernames?: string[];
+  location?: string;
+  company?: string;
+}
+
+export interface OsintAccount {
+  source: string;
+  username?: string;
+  display_name?: string;
+  url: string;
+  avatar_url?: string;
+  bio?: string;
+  location?: string;
+  company?: string;
+  email?: string;
+  links?: string[];
+  score: number;
+  confidence: "likely" | "possible" | "weak";
+  evidence: string[];
+}
+
+export interface OsintSourceStatus {
+  source: string;
+  status: "ok" | "error" | "skipped";
+  message?: string;
+  found: number;
+}
+
+export interface OsintReport {
+  subject: OsintSubject;
+  accounts: OsintAccount[];
+  sources: OsintSourceStatus[];
+  warnings: string[];
+  checked_at: string;
+}
+
 // ---- shared browser (Function → Browser; server/sharedbrowser.go) ----
 export interface SharedBrowserTab {
   id: string;
