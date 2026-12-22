@@ -120,7 +120,7 @@ func TestTaskFocusMigrationIdempotent(t *testing.T) {
 	}
 	defer d.Close()
 
-	migration, err := fs.ReadFile(migrationsFS(), "0043_task_focus.sql")
+	migration, err := fs.ReadFile(migrationsFS(), "0050_task_focus.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

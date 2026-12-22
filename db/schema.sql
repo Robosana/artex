@@ -1696,7 +1696,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_mode TEXT NOT NULL DEFAULT 'goal
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_profile TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_risk_classes JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_candidates_omitted BOOLEAN NOT NULL DEFAULT FALSE;
--- Task focus: 'security' (default) or 'people_osint'. Mirrors migration 0043;
+-- Task focus: 'security' (default) or 'people_osint'. Mirrors migration 0050;
 -- the named CHECK is created only when absent so every startup stays idempotent.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_focus TEXT NOT NULL DEFAULT 'security';
 DO $$
