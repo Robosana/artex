@@ -81,6 +81,8 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  OsintReport,
+  OsintSubject,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -1289,6 +1291,9 @@ export const api = {
     post<{ ok: boolean; bot: ChatBridgeIdentity; latency_ms: number }>(
       `/chat-bridges/${encodeURIComponent(kind)}/test`,
     ),
+
+  // ---- People OSINT (public-account exposure check) ----
+  osintCheck: (subject: OsintSubject) => post<OsintReport>(`/osint/check`, subject),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
     const r = await apiFetch(`/report${tq(task)}`);

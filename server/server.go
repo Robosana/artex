@@ -1074,6 +1074,8 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/chat-bridges", perm.Authenticated, s.chatBridgeList)
 	s.handle(mux, "PUT /api/chat-bridges/{kind}", perm.Authenticated, s.chatBridgeSave)
 	s.handle(mux, "POST /api/chat-bridges/{kind}/test", perm.Authenticated, s.chatBridgeTest)
+	// People OSINT: public-account exposure check (read-only, no target contact).
+	s.handle(mux, "POST /api/osint/check", perm.Authenticated, s.osintCheck)
 	s.handle(mux, "POST /api/settings/web-search/test", perm.Authenticated, s.testWebSearch)
 	s.handle(mux, "POST /api/settings/global-proxy/test", perm.Authenticated, s.testGlobalProxy)
 	s.handle(mux, "GET /api/report", perm.Authenticated, s.getReport)
