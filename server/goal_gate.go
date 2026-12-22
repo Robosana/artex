@@ -4,6 +4,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -33,7 +34,7 @@ func goalGateCheck(goal string) error {
 	if goalTargetlessRE.MatchString(g) {
 		return nil
 	}
-	if len(g) < goalMinLen {
+	if utf8.RuneCountInString(g) < goalMinLen {
 		return errors.New("goal is too short to carry a testable objective (min 80 chars): name the target and what counts as success; add the literal marker [targetless] only for genuinely target-less analysis tasks")
 	}
 	if goalURLRE.MatchString(g) || goalDomainRE.MatchString(g) ||
@@ -49,10 +50,10 @@ func goalGateCheck(goal string) error {
 func taskGoalGateCheck(focus, goal string) error {
 	if focus == db.TaskFocusPeopleOSINT {
 		g := strings.TrimSpace(goal)
-		if len(g) < 20 {
+		if utf8.RuneCountInString(g) < 20 {
 			return errors.New("OSINT objective is too short: describe the public-account or exposure research you want and what the report should contain")
 		}
-		if len(g) > 4000 {
+		if utf8.RuneCountInString(g) > 4000 {
 			return errors.New("OSINT objective is too long (max 4000 chars)")
 		}
 		return nil

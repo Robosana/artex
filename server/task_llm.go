@@ -864,7 +864,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	if t.TaskFocus == db.TaskFocusPeopleOSINT {
 		wk.AddExtraTool(s.peopleOSINTCheckTool())
 	}
-	wk.SetFindingRecorder(s.evidenceStore())
+	wk.SetFindingRecorder(s.taskFindingRecorder())
 	wk.SetTriageClient(s.triageClient()) // advisory dedup on report_finding (nil = off)
 	s.applyTriageThreshold()             // stored suppression threshold (cheap, idempotent)
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
@@ -883,7 +883,11 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetConstraintInject(s.constraintInjectWorker) // operation-constraint injection into the worker (configurable, on by default)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFocus(t.TaskFocus)
-	pl.SetFindingRecorder(s.evidenceStore())
+	// The planner's run budget bounds one planning round the same way the worker's
+	// bounds one intent: Planner.Plan turns it into MaxDuration (plus the round
+	// context deadline), so a stalled provider cannot hang a round forever.
+	pl.SetRunTimeout(time.Duration(s.agentRunSeconds("planner")) * time.Second)
+	pl.SetFindingRecorder(s.taskFindingRecorder())
 	pl.SetTriageClient(s.triageClient()) // the planner registers findings too (wrap-up paths)
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
@@ -892,6 +896,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetEgressDenials(s.taskEgressDenials)          // hosts the sandbox proxy refused, and which are approved since
 	pl.SetPassiveSignals(s.taskPassiveTrafficSignals) // zero-token passive leads from recorded traffic on declared scope hosts
+	pl.SetProxyStacks(s.taskProxyStacks)              // field-aware passive proxy-stack topology on declared scope assets
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.taskWebSearchFor(t, "planner"))
@@ -909,7 +914,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	}
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFocus(t.TaskFocus)
-	main.SetFindingRecorder(s.evidenceStore())
+	main.SetFindingRecorder(s.taskFindingRecorder())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
