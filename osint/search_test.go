@@ -226,3 +226,55 @@ func TestWebSearchHonorsConfiguredTimeout(t *testing.T) {
 		t.Fatalf("discovery took %s, want the configured timeout", elapsed)
 	}
 }
+
+func TestMergeCandidatesKeepsSearchAttribution(t *testing.T) {
+	merged := mergeCandidates(
+		[]candidate{{Username: "alice", Origin: "provided"}},
+		[]candidate{{Username: "alice", Origin: webSearchOrigin, FromSearch: true}},
+	)
+	if len(merged) != 1 || merged[0].Origin != "provided" || !merged[0].FromSearch {
+		t.Fatalf("merged = %+v, want base origin with search attribution", merged)
+	}
+	score, evidence := baseFor(merged[0])
+	if score != 55 || !hasEvidence(evidence, webSearchEvidence) {
+		t.Fatalf("baseFor(merged) = %d, %v; want 55 and search evidence", score, evidence)
+	}
+
+	merged = mergeCandidates(nil, []candidate{{Username: "alice", Origin: webSearchOrigin, FromSearch: true}})
+	score, evidence = baseFor(merged[0])
+	if score != 15 || !hasEvidence(evidence, webSearchEvidence) {
+		t.Fatalf("baseFor(search-only) = %d, %v; want 15 and search evidence", score, evidence)
+	}
+}
+
+func TestWebDiscoveryAggregatesFailuresAfterLeadCap(t *testing.T) {
+	checker := NewChecker(nil)
+	checker.MaxWebCandidates = 1
+	checker.WebSearch = func(_ context.Context, query string, _ int) ([]SearchResult, error) {
+		if strings.Contains(query, "alice@example.com") {
+			return nil, errors.New("search failed")
+		}
+		return []SearchResult{{URL: "https://github.com/alice"}}, nil
+	}
+	discovery := checker.discoverWeb(context.Background(), Subject{Name: "Alice", Email: "alice@example.com"})
+	if discovery.candidates != 1 || discovery.succeeded != 1 || discovery.failures != 1 {
+		t.Fatalf("discovery = %+v, want one candidate, one success and one failure", discovery)
+	}
+	if discovery.results != 1 {
+		t.Fatalf("results = %d, want the successful query's result counted", discovery.results)
+	}
+}
+
+func TestWebSearchMaxQueries(t *testing.T) {
+	checker := NewChecker(nil)
+	checker.WebSearchMaxQueries = 1
+	var queries []string
+	checker.WebSearch = func(_ context.Context, query string, _ int) ([]SearchResult, error) {
+		queries = append(queries, query)
+		return nil, nil
+	}
+	checker.discoverWeb(context.Background(), Subject{Name: "Alice", Email: "alice@example.com"})
+	if len(queries) != 1 || queries[0] != `"Alice"` {
+		t.Fatalf("queries = %q, want only the strongest query", queries)
+	}
+}

@@ -10,17 +10,22 @@ import (
 )
 
 func baseFor(c candidate) (int, []string) {
+	score := 10
+	evidence := []string{}
 	switch c.Origin {
 	case "provided":
-		return 55, []string{"username exactly matches a supplied username"}
+		score, evidence = 55, []string{"username exactly matches a supplied username"}
 	case "email":
-		return 35, []string{"username is derived from the supplied email"}
+		score, evidence = 35, []string{"username is derived from the supplied email"}
 	case "name":
-		return 30, []string{"username is derived from the supplied name"}
+		score, evidence = 30, []string{"username is derived from the supplied name"}
 	case webSearchOrigin:
-		return 15, []string{webSearchEvidence}
+		score = 15
 	}
-	return 10, nil
+	if c.FromSearch {
+		evidence = append(evidence, webSearchEvidence)
+	}
+	return score, evidence
 }
 
 func firstError(current, next error) error {

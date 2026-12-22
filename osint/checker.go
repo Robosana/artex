@@ -51,7 +51,10 @@ type Checker struct {
 	WebSearch        WebSearchFunc
 	WebSearchSkip    string
 	WebSearchTimeout time.Duration
-	Now              func() time.Time
+	// WebSearchMaxQueries bounds provider calls per check; zero uses all
+	// generated queries (at most three).
+	WebSearchMaxQueries int
+	Now                 func() time.Time
 }
 
 // NewChecker returns a checker with production defaults.

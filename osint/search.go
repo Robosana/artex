@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -73,10 +72,14 @@ func webSearchQueries(s Subject) []string {
 	return queries
 }
 
-// discoverWeb runs search queries concurrently. A failed query does not discard
-// results from successful ones; the caller reports partial failures.
+// discoverWeb runs search queries sequentially so a single check cannot burst
+// a provider. A failed query does not discard results from successful ones;
+// the caller reports partial failures.
 func (c *Checker) discoverWeb(ctx context.Context, subject Subject) webDiscovery {
 	queries := webSearchQueries(subject)
+	if c.WebSearchMaxQueries > 0 && len(queries) > c.WebSearchMaxQueries {
+		queries = queries[:c.WebSearchMaxQueries]
+	}
 	out := webDiscovery{bySource: map[string][]candidate{}}
 	if len(queries) == 0 {
 		return out
@@ -90,17 +93,29 @@ func (c *Checker) discoverWeb(ctx context.Context, subject Subject) webDiscovery
 	if timeout <= 0 {
 		timeout = webSearchTimeout
 	}
-	var wg sync.WaitGroup
 	for i, query := range queries {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sctx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			results[i].results, results[i].err = c.WebSearch(sctx, query, webSearchResultLimit)
-		}()
+		if err := ctx.Err(); err != nil {
+			results[i].err = err
+			continue
+		}
+		sctx, cancel := context.WithTimeout(ctx, timeout)
+		results[i].results, results[i].err = c.WebSearch(sctx, query, webSearchResultLimit)
+		cancel()
 	}
-	wg.Wait()
+
+	// Aggregate every query outcome before applying the lead cap so a full
+	// result set cannot hide later failures.
+	for _, result := range results {
+		if result.err != nil {
+			out.failures++
+			if out.err == nil {
+				out.err = result.err
+			}
+			continue
+		}
+		out.succeeded++
+		out.results += len(result.results)
+	}
 
 	maxLeads := c.MaxWebCandidates
 	if maxLeads <= 0 {
@@ -133,7 +148,7 @@ func (c *Checker) discoverWeb(ctx context.Context, subject Subject) webDiscovery
 					continue
 				}
 				seenProfiles[key] = true
-				out.bySource[name] = append(out.bySource[name], candidate{Username: username, Origin: webSearchOrigin})
+				out.bySource[name] = append(out.bySource[name], candidate{Username: username, Origin: webSearchOrigin, FromSearch: true})
 				added = true
 			}
 			if added {
@@ -146,33 +161,23 @@ func (c *Checker) discoverWeb(ctx context.Context, subject Subject) webDiscovery
 			return
 		}
 		seenProfiles[key] = true
-		out.bySource[source] = append(out.bySource[source], candidate{Username: username, Origin: webSearchOrigin})
+		out.bySource[source] = append(out.bySource[source], candidate{Username: username, Origin: webSearchOrigin, FromSearch: true})
 		addUser()
 	}
 
 	for _, result := range results {
 		if result.err != nil {
-			out.failures++
-			if out.err == nil {
-				out.err = result.err
-			}
 			continue
 		}
-		out.succeeded++
-		out.results += len(result.results)
 		for _, hit := range result.results {
 			source, username, ok := profileFromSearchURL(hit.URL)
 			if !ok {
 				continue
 			}
-			before := out.candidates
 			addProfile(source, username)
-			if out.candidates == before && out.candidates >= maxLeads {
-				break
+			if out.candidates >= maxLeads {
+				return out
 			}
-		}
-		if out.candidates >= maxLeads {
-			break
 		}
 	}
 	return out
@@ -289,14 +294,19 @@ func profileFromSearchURL(raw string) (source, username string, ok bool) {
 }
 
 func mergeCandidates(base, extra []candidate) []candidate {
-	seen := map[string]bool{}
+	index := map[string]int{}
 	out := make([]candidate, 0, len(base)+len(extra))
 	for _, list := range [][]candidate{base, extra} {
 		for _, cand := range list {
-			if seen[cand.Username] {
+			if i, ok := index[cand.Username]; ok {
+				// Keep the stronger base origin for scoring, but preserve the
+				// fact that search independently surfaced the same username.
+				if cand.FromSearch {
+					out[i].FromSearch = true
+				}
 				continue
 			}
-			seen[cand.Username] = true
+			index[cand.Username] = len(out)
 			out = append(out, cand)
 		}
 	}

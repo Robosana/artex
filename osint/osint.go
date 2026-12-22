@@ -137,8 +137,9 @@ func (e *invalidUsernameError) Error() string {
 }
 
 type candidate struct {
-	Username string
-	Origin   string // provided, email, name
+	Username   string
+	Origin     string // provided, email, name, search
+	FromSearch bool   // also discovered through configured web search
 }
 
 // candidateUsernames builds the usernames worth probing. Provided usernames

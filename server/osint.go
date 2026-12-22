@@ -20,27 +20,116 @@ import (
 // checks keep the server from exhausting those APIs' anonymous rate limits; an
 // operator can retry when both slots are busy.
 var (
-	osintHTTPClient = notify.NewGuardedClient(20 * time.Second)
-	osintSemaphore  = make(chan struct{}, 2)
+	osintHTTPClient         = notify.NewGuardedClient(20 * time.Second)
+	osintSemaphore          = make(chan struct{}, 2)
+	osintWebSearchSemaphore = make(chan struct{}, 1)
 )
 
 const (
-	osintCheckTimeout          = 60 * time.Second
+	osintCheckTimeout          = 120 * time.Second
 	osintDeepSeekSearchTimeout = 120 * time.Second
 	osintDeepSeekCheckTimeout  = osintDeepSeekSearchTimeout + 30*time.Second
 )
 
+// canonicalDeepSeekSearchEndpoint accepts only the official HTTPS Anthropic
+// endpoint. WebSearchProbe cannot enforce a redirect policy, so a custom host
+// or plaintext endpoint must never receive the active profile's API key.
+func canonicalDeepSeekSearchEndpoint(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || !strings.EqualFold(u.Scheme, "https") ||
+		!strings.EqualFold(u.Hostname(), "api.deepseek.com") ||
+		(u.Port() != "" && u.Port() != "443") || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", false
+	}
+	switch strings.TrimRight(u.EscapedPath(), "/") {
+	case "/anthropic", "/anthropic/v1", "/anthropic/v1/messages":
+		return "https://api.deepseek.com/anthropic", true
+	}
+	return "", false
+}
+
+func osintSearchEndpoint(backend string) *url.URL {
+	hosts := map[string]string{
+		"ddgs":       "html.duckduckgo.com",
+		"brave-free": "api.search.brave.com",
+		"tavily":     "api.tavily.com",
+		"keenable":   "api.keenable.ai",
+		"deepseek":   "api.deepseek.com",
+	}
+	host := hosts[backend]
+	if host == "" {
+		return nil
+	}
+	return &url.URL{Scheme: "https", Host: host}
+}
+
+// validateOSINTProxy applies the same public-address guard used by the search
+// settings probe. HTTP(S) proxies are pinned to the validated address; SOCKS5
+// URLs are validated through an equivalent HTTP URL and then pinned by host.
+// The returned TLS name, when set, must be used for SNI/certificate checks
+// while dialing the pinned address.
+func validateOSINTProxy(ctx context.Context, guard *modelURLGuard, raw string) (string, string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || u.Host == "" {
+		return "", "", fmt.Errorf("invalid proxy URL")
+	}
+	normalizeOSINTProxyPort(u)
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		pinned, err := guard.validateModelURL(ctx, u.String(), "proxy", true)
+		if err != nil {
+			return "", "", err
+		}
+		return pinned.String(), "", nil
+	case "https":
+		tlsName := u.Hostname()
+		pinned, err := guard.validateModelURL(ctx, u.String(), "proxy", true)
+		if err != nil {
+			return "", "", err
+		}
+		return pinned.String(), tlsName, nil
+	case "socks5":
+		validationURL := *u
+		validationURL.Scheme = "http"
+		pinned, err := guard.validateModelURL(ctx, validationURL.String(), "proxy", true)
+		if err != nil {
+			return "", "", err
+		}
+		u.Host = pinned.Host
+		return u.String(), "", nil
+	default:
+		return "", "", fmt.Errorf("unsupported proxy scheme")
+	}
+}
+
+type osintWebSearchSettings struct {
+	Config       actool.WebSearchConfig
+	ProxyTLSName string
+	Enabled      bool
+	SkipReason   string
+}
+
+var osintProxyFromEnvironment = func(endpoint *url.URL) (*url.URL, error) {
+	return http.ProxyFromEnvironment(&http.Request{URL: endpoint})
+}
+
 // osintWebSearchConfig adapts ARTEX's saved web-search settings to the one-off
 // probe API. Discovery only uses the same backend, credentials and proxy the
 // built-in web_search tool uses; no separate OSINT search provider exists.
-func (s *Server) osintWebSearchConfig(_ context.Context) (actool.WebSearchConfig, bool, string, error) {
-	cfg := actool.WebSearchConfig{KeenableTitle: agent.KeenableSearchTitle}
+func (s *Server) osintWebSearchConfig(ctx context.Context) (osintWebSearchSettings, error) {
+	settings := osintWebSearchSettings{
+		Config: actool.WebSearchConfig{KeenableTitle: agent.KeenableSearchTitle},
+	}
+	cfg := &settings.Config
 	if s == nil || s.m == nil {
-		return cfg, false, "web search is not configured", nil
+		settings.SkipReason = "web search is not configured"
+		return settings, nil
 	}
 	on, _, _, _, _, _ := s.m.WebSearch()
 	if !on {
-		return cfg, false, "web search is disabled in Settings", nil
+		settings.SkipReason = "web search is disabled in Settings"
+		return settings, nil
 	}
 	opts := s.m.WebSearchOpts()
 	opts.Backend = strings.ToLower(strings.TrimSpace(opts.Backend))
@@ -56,53 +145,90 @@ func (s *Server) osintWebSearchConfig(_ context.Context) (actool.WebSearchConfig
 	cfg.DeepSeekModel = opts.DeepSeekModel
 	cfg.Proxy = opts.Proxy
 	if !opts.Enabled {
-		return cfg, false, "the selected web search backend is not fully configured", nil
+		settings.SkipReason = "the selected web search backend is not fully configured"
+		return settings, nil
 	}
 
+	guard := newModelURLGuard(s)
+	credentialed := opts.Backend == "brave-free" || opts.Backend == "tavily" ||
+		(opts.Backend == "keenable" && strings.TrimSpace(opts.KeenableKey) != "")
 	switch opts.Backend {
 	case "ddgs", "brave-free", "tavily", "keenable":
 		// The saved settings are sufficient. Keyed backends were already
 		// disabled by WebSearchOpts when their key is missing.
 	case deepSeekWebSearchBackend:
 		if strings.TrimSpace(opts.DeepSeekAPIKey) == "" || strings.TrimSpace(opts.DeepSeekModel) == "" {
-			return cfg, false, "DeepSeek web search is not fully configured", nil
+			settings.SkipReason = "DeepSeek web search is not fully configured"
+			return settings, nil
 		}
-		u, err := url.Parse(strings.TrimSpace(opts.DeepSeekBaseURL))
-		scheme := ""
-		if u != nil {
-			scheme = strings.ToLower(u.Scheme)
+		endpoint, ok := canonicalDeepSeekSearchEndpoint(opts.DeepSeekBaseURL)
+		if !ok {
+			settings.SkipReason = "DeepSeek web search requires the official api.deepseek.com endpoint"
+			return settings, nil
 		}
-		if err != nil || u == nil || u.Host == "" || (scheme != "https" && scheme != "http") ||
-			u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-			return cfg, false, "DeepSeek web search endpoint is invalid", nil
+		cfg.DeepSeekBaseURL = endpoint
+		if _, err := guard.validateURL(ctx, endpoint, "endpoint"); err != nil {
+			return settings, fmt.Errorf("web search endpoint is not allowed")
 		}
+		credentialed = true
 	default:
-		return cfg, false, "", fmt.Errorf("unsupported web search backend %q", opts.Backend)
+		return settings, fmt.Errorf("unsupported web search backend %q", opts.Backend)
 	}
 
-	// The proxy is saved operator configuration, just as it is for the built-in
-	// web_search tool. Validate its syntax so a malformed value cannot silently
-	// fall back to a direct connection, but keep supporting HTTP and SOCKS5.
 	if raw := strings.TrimSpace(cfg.Proxy); raw != "" {
-		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
-			return cfg, false, "", fmt.Errorf("web search proxy is invalid")
+		proxy, tlsName, err := validateOSINTProxy(ctx, guard, raw)
+		if err != nil {
+			return settings, fmt.Errorf("web search proxy is invalid or not allowed")
 		}
-		switch strings.ToLower(u.Scheme) {
-		case "http", "https", "socks5":
-		default:
-			return cfg, false, "", fmt.Errorf("web search proxy scheme is not supported")
-		}
-		cfg.Proxy = raw
+		cfg.Proxy = proxy
+		settings.ProxyTLSName = tlsName
 	} else {
 		cfg.Proxy = ""
+		if endpoint := osintSearchEndpoint(opts.Backend); endpoint != nil {
+			via, proxyErr := osintProxyFromEnvironment(endpoint)
+			if proxyErr != nil {
+				return settings, fmt.Errorf("environment proxy is invalid; configure the search proxy explicitly")
+			}
+			if via != nil {
+				if credentialed {
+					// Credentialed probes must not silently use an
+					// environment proxy; require an explicit, validated route.
+					return settings, fmt.Errorf("an environment proxy would override direct search; configure the search proxy explicitly")
+				}
+				// Keyless backends keep the built-in tool's normal routing.
+				// The loopback guard chains through this upstream and still
+				// restricts redirects to the provider authority.
+				cfg.Proxy = via.String()
+				if strings.EqualFold(via.Scheme, "https") {
+					settings.ProxyTLSName = via.Hostname()
+				}
+			}
+		}
 	}
-	return cfg, true, "", nil
+	settings.Enabled = true
+	return settings, nil
 }
 
-func osintWebSearch(cfg actool.WebSearchConfig) osint.WebSearchFunc {
+func osintWebSearch(settings osintWebSearchSettings) osint.WebSearchFunc {
+	return osintWebSearchWithProbe(settings, actool.WebSearchProbe)
+}
+
+func osintWebSearchWithProbe(
+	settings osintWebSearchSettings,
+	probe func(context.Context, actool.WebSearchConfig, string, int) ([]actool.SearchResult, error),
+) osint.WebSearchFunc {
 	return func(ctx context.Context, query string, limit int) ([]osint.SearchResult, error) {
-		results, err := actool.WebSearchProbe(ctx, cfg, query, limit)
+		// WebSearchProbe has no redirect hook. Run it through a loopback
+		// CONNECT guard that only permits the selected provider authority, so
+		// a redirect cannot forward API keys or the query to another origin.
+		proxy, err := newOSINTSearchProxy(ctx, settings.Config.Backend, settings.Config.Proxy, settings.ProxyTLSName)
+		if err != nil {
+			return nil, err
+		}
+		defer proxy.Close()
+		probeCfg := settings.Config
+		probeCfg.Proxy = proxy.URL()
+		results, err := probe(ctx, probeCfg, query, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -115,6 +241,24 @@ func osintWebSearch(cfg actool.WebSearchConfig) osint.WebSearchFunc {
 			})
 		}
 		return out, nil
+	}
+}
+
+// serializeOSINTWebSearch bounds provider calls across concurrent checks. The
+// semaphore is shared process-wide so two OSINT requests cannot burst a
+// rate-limited or per-call-billed backend.
+func serializeOSINTWebSearch(fn osint.WebSearchFunc) osint.WebSearchFunc {
+	if fn == nil {
+		return nil
+	}
+	return func(ctx context.Context, query string, limit int) ([]osint.SearchResult, error) {
+		select {
+		case osintWebSearchSemaphore <- struct{}{}:
+			defer func() { <-osintWebSearchSemaphore }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return fn(ctx, query, limit)
 	}
 }
 
@@ -143,9 +287,9 @@ func (s *Server) osintCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	searchCfg, searchEnabled, searchSkip, searchErr := s.osintWebSearchConfig(r.Context())
+	searchSettings, searchErr := s.osintWebSearchConfig(r.Context())
 	checkTimeout := osintCheckTimeout
-	if searchEnabled && searchCfg.Backend == deepSeekWebSearchBackend {
+	if searchSettings.Enabled && searchSettings.Config.Backend == deepSeekWebSearchBackend {
 		checkTimeout = osintDeepSeekCheckTimeout
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), checkTimeout)
@@ -157,13 +301,14 @@ func (s *Server) osintCheck(w http.ResponseWriter, r *http.Request) {
 		checker.WebSearch = func(context.Context, string, int) ([]osint.SearchResult, error) {
 			return nil, searchErr
 		}
-	case searchEnabled:
-		checker.WebSearch = osintWebSearch(searchCfg)
-		if searchCfg.Backend == deepSeekWebSearchBackend {
+	case searchSettings.Enabled:
+		checker.WebSearch = serializeOSINTWebSearch(osintWebSearch(searchSettings))
+		if searchSettings.Config.Backend == deepSeekWebSearchBackend {
 			checker.WebSearchTimeout = osintDeepSeekSearchTimeout
+			checker.WebSearchMaxQueries = 1
 		}
 	default:
-		checker.WebSearchSkip = searchSkip
+		checker.WebSearchSkip = searchSettings.SkipReason
 	}
 	report := checker.Check(ctx, subject)
 	w.Header().Set("Cache-Control", "no-store")
