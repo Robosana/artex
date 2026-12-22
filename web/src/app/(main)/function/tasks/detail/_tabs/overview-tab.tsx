@@ -68,7 +68,7 @@ import {
 // Cache hit rate = cache read / input (InputTokens already includes the cache_read subset, so the ratio is 0–100%).
 function cacheHitRate(cacheRead: number, input: number): string {
   if (input <= 0) return "—";
-  return Math.round((cacheRead / input) * 100) + "%";
+  return `${Math.round((cacheRead / input) * 100)}%`;
 }
 
 // Display value of one test-scope row: domain / CIDR / company.
@@ -427,6 +427,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
+  const isPeopleOsint = task?.task_focus === "people_osint";
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   const frontierPct = frontier ? frontierProgressPct(frontier) : null;
   const submitFrontierWaive = async () => {
@@ -804,7 +805,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      <TaskInterceptRulesCard taskId={taskId} />
+      {!isPeopleOsint && <TaskInterceptRulesCard taskId={taskId} />}
       {task?.task_mode === "coverage" && frontier && (
         <Card>
           <CardHeader>
@@ -1069,102 +1070,106 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      {/* Test scope: coverage denominator (only approved entries grant egress); can be edited manually. */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Test scope")}
-            <span className="text-muted-foreground text-xs font-normal">
-              {t("(coverage scope; only approved entries grant worker egress, {count} in total)", {
-                count: scope.length,
-              })}
-            </span>
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {/* Add form */}
-          <div className="flex flex-wrap items-center gap-2">
-            <NativeSelect
-              size="sm"
-              value={scopeKind}
-              onChange={(e) =>
-                dispatch({ type: "scopeFormChanged", patch: { kind: e.target.value as TaskScopeRow["kind"] } })
-              }
-            >
-              <NativeSelectOption value="root_domain">{t("Root domain")}</NativeSelectOption>
-              <NativeSelectOption value="subdomain">{t("Subdomain")}</NativeSelectOption>
-              <NativeSelectOption value="ip">IP</NativeSelectOption>
-              <NativeSelectOption value="cidr">CIDR</NativeSelectOption>
-              <NativeSelectOption value="icp">ICP</NativeSelectOption>
-              <NativeSelectOption value="keyword">{t("Keyword")}</NativeSelectOption>
-              <NativeSelectOption value="company">{t("Company")}</NativeSelectOption>
-            </NativeSelect>
-            <Input
-              className="h-7 w-56 text-sm"
-              placeholder={
-                scopeKind === "company"
-                  ? t("Company name or id")
-                  : scopeKind === "ip" || scopeKind === "cidr"
-                    ? t("e.g. 10.0.0.1 or 10.0.0.0/24")
-                    : scopeKind === "icp"
-                      ? t("e.g. Beijing ICP No.12345678-1")
-                      : scopeKind === "keyword"
-                        ? t("e.g. a company-name keyword")
-                        : t("e.g. example.com")
-              }
-              value={scopeValueInput}
-              onChange={(e) => dispatch({ type: "scopeFormChanged", patch: { value: e.target.value } })}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void addScope();
-              }}
-              disabled={scopeBusy}
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={scopeBusy || !scopeValueInput.trim()}
-              onClick={() => void addScope()}
-            >
-              <PlusIcon className="size-3.5" /> {t("Add")}
-            </Button>
-            {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
-          </div>
-          {/* Scope list */}
-          {scope.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              {scope.map((row) => (
-                <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                  <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
-                    {SCOPE_KIND_LABELS[row.kind]}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
-                  {row.task_id.toString() === taskId ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      onClick={() => void removeScope(row)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  ) : (
-                    <span className="text-muted-foreground shrink-0 text-xs">{t("Inherited")}</span>
-                  )}
+      {!isPeopleOsint && (
+        <>
+          {/* Test scope: coverage denominator (only approved entries grant egress); can be edited manually. */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Test scope")}
+                <span className="text-muted-foreground text-xs font-normal">
+                  {t("(coverage scope; only approved entries grant worker egress, {count} in total)", {
+                    count: scope.length,
+                  })}
+                </span>
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-3">
+              {/* Add form */}
+              <div className="flex flex-wrap items-center gap-2">
+                <NativeSelect
+                  size="sm"
+                  value={scopeKind}
+                  onChange={(e) =>
+                    dispatch({ type: "scopeFormChanged", patch: { kind: e.target.value as TaskScopeRow["kind"] } })
+                  }
+                >
+                  <NativeSelectOption value="root_domain">{t("Root domain")}</NativeSelectOption>
+                  <NativeSelectOption value="subdomain">{t("Subdomain")}</NativeSelectOption>
+                  <NativeSelectOption value="ip">IP</NativeSelectOption>
+                  <NativeSelectOption value="cidr">CIDR</NativeSelectOption>
+                  <NativeSelectOption value="icp">ICP</NativeSelectOption>
+                  <NativeSelectOption value="keyword">{t("Keyword")}</NativeSelectOption>
+                  <NativeSelectOption value="company">{t("Company")}</NativeSelectOption>
+                </NativeSelect>
+                <Input
+                  className="h-7 w-56 text-sm"
+                  placeholder={
+                    scopeKind === "company"
+                      ? t("Company name or id")
+                      : scopeKind === "ip" || scopeKind === "cidr"
+                        ? t("e.g. 10.0.0.1 or 10.0.0.0/24")
+                        : scopeKind === "icp"
+                          ? t("e.g. Beijing ICP No.12345678-1")
+                          : scopeKind === "keyword"
+                            ? t("e.g. a company-name keyword")
+                            : t("e.g. example.com")
+                  }
+                  value={scopeValueInput}
+                  onChange={(e) => dispatch({ type: "scopeFormChanged", patch: { value: e.target.value } })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addScope();
+                  }}
+                  disabled={scopeBusy}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={scopeBusy || !scopeValueInput.trim()}
+                  onClick={() => void addScope()}
+                >
+                  <PlusIcon className="size-3.5" /> {t("Add")}
+                </Button>
+                {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
+              </div>
+              {/* Scope list */}
+              {scope.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {scope.map((row) => (
+                    <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                      <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                        {SCOPE_KIND_LABELS[row.kind]}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
+                      <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                      {row.task_id.toString() === taskId ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          onClick={() => void removeScope(row)}
+                        >
+                          <Trash2Icon className="size-3.5 text-red-500" />
+                        </Button>
+                      ) : (
+                        <span className="text-muted-foreground shrink-0 text-xs">{t("Inherited")}</span>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          ) : (
-            <p className="text-muted-foreground text-sm">
-              {t("No test scope yet; once added it serves as the asset coverage denominator.")}
-            </p>
-          )}
-        </CardContent>
-      </Card>
-      {/* Egress: what the per-task proxy enforces and its recent decisions */}
-      <TaskEgressCard taskId={taskId} />
-      {/* World model: renders nothing while the optional feature is off and has recorded nothing */}
-      <TaskJepaCard taskId={taskId} />
+              ) : (
+                <p className="text-muted-foreground text-sm">
+                  {t("No test scope yet; once added it serves as the asset coverage denominator.")}
+                </p>
+              )}
+            </CardContent>
+          </Card>
+          {/* Egress: what the per-task proxy enforces and its recent decisions */}
+          <TaskEgressCard taskId={taskId} />
+          {/* World model: renders nothing while the optional feature is off and has recorded nothing */}
+          <TaskJepaCard taskId={taskId} />
+        </>
+      )}
       {/* Heartbeat */}
       <Card>
         <CardHeader>

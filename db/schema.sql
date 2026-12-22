@@ -1696,6 +1696,20 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_mode TEXT NOT NULL DEFAULT 'goal
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_profile TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_risk_classes JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_candidates_omitted BOOLEAN NOT NULL DEFAULT FALSE;
+-- Task focus: 'security' (default) or 'people_osint'. Mirrors migration 0043;
+-- the named CHECK is created only when absent so every startup stays idempotent.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_focus TEXT NOT NULL DEFAULT 'security';
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'tasks'::regclass
+          AND conname = 'tasks_task_focus_valid'
+    ) THEN
+        ALTER TABLE tasks ADD CONSTRAINT tasks_task_focus_valid
+            CHECK (task_focus IN ('security', 'people_osint'));
+    END IF;
+END $$;
 ALTER TABLE coverage_ledger ADD COLUMN IF NOT EXISTS actor TEXT NOT NULL DEFAULT '';
 ALTER TABLE coverage_ledger_history ADD COLUMN IF NOT EXISTS actor TEXT NOT NULL DEFAULT '';
 ALTER TABLE coverage_ledger ADD COLUMN IF NOT EXISTS vector TEXT NOT NULL DEFAULT '';

@@ -22,7 +22,6 @@ import {
   Sparkles,
   Target,
   Terminal,
-  UserSearch,
   Wrench,
 } from "lucide-react";
 
@@ -94,7 +93,6 @@ export const sidebarItems: NavGroup[] = [
       { id: "browser", title: t("Browser"), url: "/function/browser", icon: Globe },
       { id: "commands", title: t("Tool Execution"), url: "/function/commands", icon: Terminal },
       { id: "llm-records", title: t("LLM Recording"), url: "/function/llm-records", icon: Radio },
-      { id: "osint", title: t("People OSINT"), url: "/function/osint", icon: UserSearch },
     ],
   },
   {

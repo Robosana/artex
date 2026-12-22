@@ -22,18 +22,21 @@ type MainAgent struct {
 	findingRecorder FindingRecorder
 	prov            llm.Provider
 	model           string
-	tx              *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window          int                                    // context window in tokens (for compaction)
-	windowFn        func() int                             // optional dynamic task-chain minimum
-	maxTurns        int                                    // max agent turns per run (0 = unlimited)
-	proxyAddr       string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert     string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch       WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
-	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
+	window          int               // context window in tokens (for compaction)
+	windowFn        func() int        // optional dynamic task-chain minimum
+	maxTurns        int               // max agent turns per run (0 = unlimited)
+	proxyAddr       string            // recording proxy for WebFetch (empty = direct)
+	proxyCACert     string            // recording proxy's CA cert path (HTTPS verify)
+	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
+	// focus selects the task workflow. Empty/security keep the legacy main
+	// agent; people_osint switches to the code-owned OSINT prompt/tools.
+	focus          string
+	workDir        string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	steerWork      func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
+	nonStreamingFn func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn   func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn    func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -80,6 +83,9 @@ func (m *MainAgent) SetFactTraffic(FactTrafficLookup) {}
 
 // SetWebSearch selects the web_search backend for the main agent (off by default).
 func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
+
+// SetFocus selects the task workflow (empty/security = legacy behavior).
+func (m *MainAgent) SetFocus(focus string) { m.focus = focus }
 
 // SetSteerWork wires the engine callback that lets the main agent's steer_work
 // tool inject a mid-run course-correction into a running work (nil = tool off).
@@ -129,16 +135,30 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals adds a goal → record a "human added a goal: …" trigger for the planner
 	tsx.SetNotifyHint(notifyHint) // add_hint adds hints → record a "human added N strategic hints: …" trigger for the planner (origin "human")
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
-	// Orchestration domain tools only (no SDK DefaultTools, no WebFetch).
-	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
-	base := tsx.DropCoverageTools(tsx.MainAgentTools())
+	osint := isPeopleOSINTFocus(m.focus)
+	var base []actool.CoreTool
+	if osint {
+		// People-OSINT: observation + steering tools only (no SDK defaults,
+		// no WebFetch, no security/asset/finding tools).
+		base = tsx.OSINTMainAgentTools()
+	} else {
+		// Orchestration domain tools only (no SDK DefaultTools, no WebFetch).
+		// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
+		base = tsx.DropCoverageTools(tsx.MainAgentTools())
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
+	if osint {
+		// Filter after augmentation so DB-injected domain tools, MCP, and
+		// skills cannot leak into the OSINT main agent.
+		tools = filterOSINTMainAgentTools(tools)
+		def = osintDeferredInfo(def)
+	}
 	// the main run directory <workDir>/tasks/<taskID>/main, created up front.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	system, boundary := deferredSystem(mainAgentSystemForFocus(m.focus, goal, m.workDir, mainDir), def)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,

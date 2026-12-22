@@ -74,6 +74,7 @@ type Task struct {
 	PlanQuietMode        bool                   `json:"plan_quiet_mode"`        // planner quiet-mode switch (#86), editable mid-run
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset coverage feature switch (fixed at creation, on by default)
 	TaskMode             string                 `json:"task_mode"`              // "goal" (default) or "coverage" (Active-SLAM frontier)
+	TaskFocus            string                 `json:"task_focus"`             // "security" (default) or "people_osint"
 	CoverageProfile      string                 `json:"coverage_profile,omitempty"`
 	CoverageRiskClasses  []string               `json:"coverage_risk_classes,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
@@ -1257,6 +1258,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		PlanQuietMode:       pt.PlanQuietMode,
 		CoverageEnabled:     pt.CoverageEnabled,
 		TaskMode:            pt.TaskMode,
+		TaskFocus:           pt.TaskFocus,
 		CoverageProfile:     pt.CoverageProfile,
 		CoverageRiskClasses: append([]string(nil), pt.CoverageRiskClasses...),
 		FirstRunAt:          unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),

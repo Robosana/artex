@@ -41,6 +41,10 @@ justify it, and every autonomous action passes through scope rules, approval gat
   token and turn budgets, a target noise governor, and prompt-injection framing on tool output.
 - **Self-hosted and model-agnostic.** One Go binary with the Next.js UI embedded, PostgreSQL,
   your own Anthropic/OpenAI-compatible endpoint, or a local Ollama.
+- **Task focuses, one execution model.** Security assessments and defensive People OSINT both
+  run through the same planner/worker graph. A People OSINT task uses only operator-supplied
+  identifiers, ARTEX's configured web search for discovery, and documented public APIs for
+  verification; matches are leads, not proof of identity.
 
 ---
 

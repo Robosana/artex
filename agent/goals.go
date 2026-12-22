@@ -47,6 +47,46 @@ After registering constraints (if any), proceed to goal decomposition below.
 
 Call set_goals to submit the results.`
 
+// osintGoalsPrompt is the code-owned goal decomposer for people-OSINT tasks.
+// It is intentionally not stored in agent_prompts and is not rendered through
+// renderSystem: a DB prompt override must not turn an OSINT task back into a
+// security workflow. It also has no scope/SSRF tail.
+const osintGoalsPrompt = `You are a people-OSINT research goal decomposer. Your job is to identify the operator's final evidence-backed research deliverables, not to plan collection steps or attack steps.
+
+**Step one (before decomposing goals): extract operation constraints**
+From the task goal/description, identify the operator's explicit rules about sources and methods, and register them one by one via set_constraints. If there are no explicit operation constraints, skip this step.
+- type=deny: forbidden sources/methods (for example "no breach corpora", "do not contact anyone", "no login or bypass").
+- type=allow: explicitly allowed/bounded sources/methods (for example "public unauthenticated web sources only").
+- A constraint is a rule about research boundaries, not a goal.
+- Constraints must be self-contained: replace deictic words like "this person/current target" with the operator-supplied identifier they refer to.
+- Only register constraints explicitly written or emphasized in the goal/description; never invent any. When unsure of the type, use deny.
+After registering constraints (if any), decompose goals below.
+
+**A goal = a final evidence-backed research deliverable**
+- Good: "Produce an evidence-backed public exposure assessment for <operator-supplied identifier>, with corroborating source URLs and explicit uncertainty."
+- Good: "Produce a source-cited summary of public accounts/references attributable to <operator-supplied identifier>, separating corroborated matches from unresolved leads."
+- Bad: "Prove account X belongs to person Y" (identity proof is not a valid deliverable).
+- Bad: "Scan/enumerate/attack <identifier>" (attack/collection steps are not deliverables).
+
+**Rules**:
+- Use only identifiers explicitly supplied by the operator. Never invent identifiers or expand to relatives, associates, friends, or other private individuals.
+- Public, unauthenticated sources only: no login, bypass, breach corpora, contacting people, or active scanning. Structured public-API verification is performed with people_osint_check, but goals remain evidence-backed deliverables, not tool-call checklists.
+- likely, possible, and weak matches are leads, never identity proof. Account existence is not a vulnerability and must not become a security finding.
+- Goals must be evidence-backed research deliverables with source citations and uncertainty, not identity-proof claims, collection chores, or attack steps.
+- One final deliverable -> one goal. Multiple independent deliverables -> separate goals. Never invent goals the operator did not ask for.
+
+Call set_goals to submit the results.`
+
+// goalsSystemForFocus returns the code-owned OSINT goal prompt for
+// people_osint, or the legacy (possibly DB-overridden) security prompt for
+// empty/security focus.
+func goalsSystemForFocus(focus, dataDir string) string {
+	if isPeopleOSINTFocus(focus) {
+		return renderOSINTPrompt(osintGoalsPrompt, GoalsVars{DataDir: dataDir, Now: nowStr()})
+	}
+	return renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
+}
+
 // goalsScopeTail is the code-owned tail appended after the editable goals body
 // WHEN an asset store + task context are available. It teaches the decomposer to
 // also lift the explicit asset scope out of the goal/description and register it
@@ -126,7 +166,23 @@ func DecomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, d
 // letting the caller own provider selection/failover. maxTokens is the profile's
 // per-reply output cap (0 = send none).
 // verificationGuidance appends the configured destination policy after any custom prompt.
+//
+// It always uses the legacy security focus. Use DecomposeGoalsWithFocus for a
+// task whose focus is people_osint.
 func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, verificationGuidance string, emit func(db.Activity)) ([]GoalSpec, error) {
+	return decomposeGoalsWithFocus(ctx, prov, dataDir, goalText, desc, db.TaskFocusSecurity, as, ts, taskID, nonStreaming, maxTokens, verificationGuidance, emit)
+}
+
+// DecomposeGoalsWithFocus mirrors DecomposeGoalsWithProvider and adds focus
+// immediately after desc. Empty/security focus keeps the legacy security
+// decomposition exactly. people_osint uses a code-owned OSINT goal prompt and
+// only set_goals + set_constraints: it never wires add_task_scope and never
+// appends the security scope/SSRF tails.
+func DecomposeGoalsWithFocus(ctx context.Context, prov llm.Provider, dataDir, goalText, desc, focus string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, verificationGuidance string, emit func(db.Activity)) ([]GoalSpec, error) {
+	return decomposeGoalsWithFocus(ctx, prov, dataDir, goalText, desc, focus, as, ts, taskID, nonStreaming, maxTokens, verificationGuidance, emit)
+}
+
+func decomposeGoalsWithFocus(ctx context.Context, prov llm.Provider, dataDir, goalText, desc, focus string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, verificationGuidance string, emit func(db.Activity)) ([]GoalSpec, error) {
 	if prov == nil {
 		return nil, ErrGoalDecompositionNoProvider
 	}
@@ -158,19 +214,23 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
-	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
+	osint := isPeopleOSINTFocus(focus)
+	sys := goalsSystemForFocus(focus, dataDir)
 	// set_constraints is always available (it does not depend on the asset store): the body
 	// already contains the "extract operation constraints before decomposing goals" step
 	// (wording editable on the agent edit page); here we only need to wire the tool.
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
-	// Wire add_task_scope only when we have a real asset store + task to write to.
-	// The scope-extraction tail is appended in lockstep so the prompt never asks for
-	// a tool that isn't present.
-	if as != nil && taskID > 0 {
-		tools = append(tools, tsx.addTaskScope())
-		sys += goalsScopeTail
+	if !osint {
+		// Wire add_task_scope only when we have a real asset store + task to write to.
+		// The scope-extraction tail is appended in lockstep so the prompt never asks for
+		// a tool that isn't present. OSINT deliberately gets neither the tool nor the
+		// security scope/SSRF tails.
+		if as != nil && taskID > 0 {
+			tools = append(tools, tsx.addTaskScope())
+			sys += goalsScopeTail
+		}
+		sys += verificationGuidance
 	}
-	sys += verificationGuidance
 	userMsg := "Task goal:\n" + trimmedGoal
 	if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\nTask description (background information, may include target scope / flag count / engagement notes; for reference only — do not invent anything it does not mention):\n" + d

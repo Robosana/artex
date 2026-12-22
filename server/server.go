@@ -605,6 +605,17 @@ func (s *Server) webSearchFor(key string) agent.WebSearchOpts {
 	return o
 }
 
+// taskWebSearchFor resolves web search for a task agent. People-OSINT research
+// depends on ARTEX's configured built-in search for discovery, so it uses the
+// global backend/credentials even when the generic per-agent web_search toggle
+// is off. A globally disabled or incomplete backend still stays disabled.
+func (s *Server) taskWebSearchFor(t *Task, key string) agent.WebSearchOpts {
+	if t != nil && t.TaskFocus == db.TaskFocusPeopleOSINT {
+		return s.m.WebSearchOpts()
+	}
+	return s.webSearchFor(key)
+}
+
 // nonStreamingResolver returns a resolver capturing a profile's streaming choice.
 // The agents read it per run; a profile change rebuilds the agents (applyLLM),
 // so the captured value is always the one in effect for this build.
@@ -1074,8 +1085,6 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/chat-bridges", perm.Authenticated, s.chatBridgeList)
 	s.handle(mux, "PUT /api/chat-bridges/{kind}", perm.Authenticated, s.chatBridgeSave)
 	s.handle(mux, "POST /api/chat-bridges/{kind}/test", perm.Authenticated, s.chatBridgeTest)
-	// People OSINT: public-account exposure check (read-only, no target contact).
-	s.handle(mux, "POST /api/osint/check", perm.Authenticated, s.osintCheck)
 	s.handle(mux, "POST /api/settings/web-search/test", perm.Authenticated, s.testWebSearch)
 	s.handle(mux, "POST /api/settings/global-proxy/test", perm.Authenticated, s.testGlobalProxy)
 	s.handle(mux, "GET /api/report", perm.Authenticated, s.getReport)
@@ -2015,6 +2024,7 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	TaskMode             string   `json:"task_mode,omitempty"`         // "goal" (default) or "coverage" (Active-SLAM frontier mode)
+	TaskFocus            string   `json:"task_focus,omitempty"`        // "security" (default) or "people_osint"
 	CoverageProfile      string   `json:"coverage_profile,omitempty"`  // built-in profile: web_api, auth_access, recon_surface
 	CoverageRiskClasses  []string `json:"coverage_risk_classes,omitempty"`
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
@@ -2037,7 +2047,36 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Description) == "" {
+	focus, err := db.NormalizeTaskFocus(req.TaskFocus)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	req.TaskFocus = focus
+	if focus == db.TaskFocusPeopleOSINT {
+		if strings.TrimSpace(req.Description) == "" {
+			writeErr(w, 400, "People OSINT tasks require subject identifiers and context in the description")
+			return
+		}
+		if len(req.Description) > 8000 {
+			writeErr(w, 400, "People OSINT subject context is too long (max 8000 chars)")
+			return
+		}
+		if len(req.SourceTaskIDs) > 0 || len(req.CompanyIDs) > 0 || len(req.InterceptRules) > 0 || len(req.Credentials) > 0 {
+			writeErr(w, 400, "linked tasks, company scopes, intercept rules, and test credentials are not valid for People OSINT tasks")
+			return
+		}
+		// OSINT is a research workflow, not a network-assessment mode. Force the
+		// security-only execution controls off even if a client sends them.
+		falseValue := false
+		req.SeedFirstIntent = &falseValue
+		req.CoverageEnabled = &falseValue
+		req.TargetGate = &falseValue
+		req.Turbo = &falseValue
+		req.TaskMode = db.TaskModeGoal
+		req.CoverageProfile = ""
+		req.CoverageRiskClasses = nil
+	} else if strings.TrimSpace(req.Description) == "" {
 		req.Description = "Unnamed task"
 	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
@@ -2047,7 +2086,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := goalGateCheck(req.Goal); err != nil {
+	if err := taskGoalGateCheck(focus, req.Goal); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -2094,6 +2133,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
 		CoverageEnabled:     req.CoverageEnabled,
 		TaskMode:            req.TaskMode,
+		TaskFocus:           req.TaskFocus,
 		CoverageProfile:     req.CoverageProfile,
 		CoverageRiskClasses: req.CoverageRiskClasses,
 		InterceptRules:      interceptRules,

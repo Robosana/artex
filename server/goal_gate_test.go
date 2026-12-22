@@ -3,7 +3,27 @@ package server
 import (
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/db"
 )
+
+func TestTaskGoalGateCheckPeopleOSINT(t *testing.T) {
+	good := "Identify publicly discoverable accounts for the supplied subject and produce a sourced report with confidence labels."
+	if err := taskGoalGateCheck(db.TaskFocusPeopleOSINT, good); err != nil {
+		t.Fatalf("people-OSINT objective rejected: %v", err)
+	}
+	if err := taskGoalGateCheck(db.TaskFocusPeopleOSINT, "find accounts"); err == nil {
+		t.Fatal("short people-OSINT objective was accepted")
+	}
+	if err := taskGoalGateCheck(db.TaskFocusPeopleOSINT, strings.Repeat("x", 4001)); err == nil {
+		t.Fatal("oversized people-OSINT objective was accepted")
+	}
+	// The same objective is not a valid security-assessment goal: it names no
+	// URL/host/IP/path.
+	if err := taskGoalGateCheck(db.TaskFocusSecurity, good); err == nil {
+		t.Fatal("security focus accepted a targetless OSINT objective")
+	}
+}
 
 func TestGoalGateCheck(t *testing.T) {
 	good := map[string]string{

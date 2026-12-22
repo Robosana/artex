@@ -5,6 +5,7 @@ import test from "node:test";
 const reduce = (actions, state = initialCreateTaskSheetState) => actions.reduce(createTaskSheetReducer, state);
 
 test("defaults to goal mode with web_api profile, coverage enabled, and turbo enabled", () => {
+  assert.equal(initialCreateTaskSheetState.form.taskFocus, "security");
   assert.equal(initialCreateTaskSheetState.form.taskMode, "goal");
   assert.equal(initialCreateTaskSheetState.form.coverageProfile, "web_api");
   assert.equal(initialCreateTaskSheetState.form.coverageEnabled, true);
@@ -25,6 +26,34 @@ test("switching to coverage mode forces coverageEnabled on; disabling coverage r
   assert.equal(s2.form.taskMode, "goal");
 });
 
+test("people OSINT focus forces research-safe controls and clears scoped inputs", () => {
+  const s = reduce([
+    {
+      type: "formFieldChanged",
+      patch: {
+        companyIDs: [7],
+        interceptRules: [{ pattern: "example.com", action: "allow", enabled: true }],
+        credentials: [{ domain: "example.com", username: "a", password: "b", note: "" }],
+        taskMode: "coverage",
+        coverageEnabled: true,
+        targetGateMode: "on",
+        turbo: true,
+        seedFirstIntent: true,
+      },
+    },
+    { type: "formFieldChanged", patch: { taskFocus: "people_osint" } },
+  ]);
+  assert.equal(s.form.taskFocus, "people_osint");
+  assert.equal(s.form.taskMode, "goal");
+  assert.equal(s.form.coverageEnabled, false);
+  assert.equal(s.form.targetGateMode, "off");
+  assert.equal(s.form.turbo, false);
+  assert.equal(s.form.seedFirstIntent, false);
+  assert.deepEqual(s.form.companyIDs, []);
+  assert.deepEqual(s.form.interceptRules, []);
+  assert.deepEqual(s.form.credentials, []);
+});
+
 test("taskCreated resets taskMode, coverageProfile, and turbo to defaults", () => {
   const s = reduce([
     { type: "openChanged", open: true },
@@ -32,6 +61,7 @@ test("taskCreated resets taskMode, coverageProfile, and turbo to defaults", () =
     { type: "taskCreated" },
   ]);
   assert.equal(s.open, false);
+  assert.equal(s.form.taskFocus, "security");
   assert.equal(s.form.taskMode, "goal");
   assert.equal(s.form.coverageProfile, "web_api");
   assert.equal(s.form.turbo, true);

@@ -12,6 +12,7 @@ import type {
   CoverageProfile,
   LLMProfile,
   TaskCredentialInput,
+  TaskFocus,
   TaskMode,
 } from "@/lib/types";
 
@@ -37,6 +38,8 @@ export type CreateTaskForm = {
   categoryID: number | undefined;
   description: string;
   goal: string;
+  /** Task focus: "security" (default) or "people_osint" (People OSINT research). */
+  taskFocus: TaskFocus;
   selectedTemplateID: number | null;
   sourceTaskIDs: string[];
   companyIDs: number[];
@@ -107,6 +110,7 @@ export const initialCreateTaskForm: CreateTaskForm = {
   categoryID: undefined,
   description: "",
   goal: "",
+  taskFocus: "security",
   selectedTemplateID: null,
   sourceTaskIDs: [],
   companyIDs: [],
@@ -148,7 +152,21 @@ export function createTaskSheetReducer(
       return { ...state, open: action.open };
     case "formFieldChanged": {
       const next = { ...state.form, ...action.patch };
-      if (action.patch.taskMode === "coverage") {
+      const enteringPeopleOsint = next.taskFocus === "people_osint" && state.form.taskFocus !== "people_osint";
+      if (next.taskFocus === "people_osint") {
+        // People OSINT is a goal-only research workflow: force the security-only
+        // execution controls off, and drop scoped inputs when the focus changes.
+        next.taskMode = "goal";
+        next.coverageEnabled = false;
+        next.targetGateMode = "off";
+        next.turbo = false;
+        next.seedFirstIntent = false;
+        if (enteringPeopleOsint) {
+          next.companyIDs = [];
+          next.interceptRules = [];
+          next.credentials = [];
+        }
+      } else if (action.patch.taskMode === "coverage") {
         next.coverageEnabled = true;
       } else if (action.patch.coverageEnabled === false) {
         next.taskMode = "goal";

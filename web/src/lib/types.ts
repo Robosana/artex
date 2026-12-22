@@ -4,6 +4,7 @@
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 export type TaskMode = "goal" | "coverage";
+export type TaskFocus = "security" | "people_osint";
 export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
 export interface Task {
@@ -42,6 +43,7 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
+  task_focus?: TaskFocus | string; // "security" (default) or "people_osint" (People OSINT research)
   task_mode?: TaskMode | string; // "goal" (default) or "coverage" (Active-SLAM frontier mode)
   coverage_profile?: string; // built-in coverage profile name when in coverage mode
   coverage_risk_classes?: string[]; // normalized risk classes tracked in coverage mode
@@ -2011,46 +2013,6 @@ export interface ChatBridge {
   secret_keys: string[];
   status: ChatBridgeStatus;
   updated_at?: string;
-}
-
-// ---- People OSINT (public-account exposure check) ----
-export interface OsintSubject {
-  name?: string;
-  email?: string;
-  usernames?: string[];
-  location?: string;
-  company?: string;
-}
-
-export interface OsintAccount {
-  source: string;
-  username?: string;
-  display_name?: string;
-  url: string;
-  avatar_url?: string;
-  bio?: string;
-  location?: string;
-  company?: string;
-  email?: string;
-  links?: string[];
-  score: number;
-  confidence: "likely" | "possible" | "weak";
-  evidence: string[];
-}
-
-export interface OsintSourceStatus {
-  source: string;
-  status: "ok" | "error" | "skipped";
-  message?: string;
-  found: number;
-}
-
-export interface OsintReport {
-  subject: OsintSubject;
-  accounts: OsintAccount[];
-  sources: OsintSourceStatus[];
-  warnings: string[];
-  checked_at: string;
 }
 
 // ---- shared browser (Function → Browser; server/sharedbrowser.go) ----

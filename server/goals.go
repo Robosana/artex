@@ -30,8 +30,14 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
-	s.seed(t, seedText)
-	s.fingerprintTaskAsync(t, seedText)
+	if t.TaskFocus == db.TaskFocusPeopleOSINT {
+		// People OSINT must not turn names, emails, or profile URLs into network
+		// assets or actively fingerprint them. Research starts from the task's
+		// origin fact and the OSINT-specific goal/planner prompts.
+	} else {
+		s.seed(t, seedText)
+		s.fingerprintTaskAsync(t, seedText)
+	}
 	if seedFirstIntent {
 		s.seedFirstIntent(t)
 	}
@@ -440,7 +446,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed, err := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), ssrfVerificationGuidance(s.m.pg), emit)
+	decomposed, err := agent.DecomposeGoalsWithFocus(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, t.TaskFocus, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), ssrfVerificationGuidance(s.m.pg), emit)
 	s.engine.EndLLMCall(t.ID)
 	if err != nil {
 		if errors.Is(err, agent.ErrGoalDecompositionNoProvider) {

@@ -52,6 +52,11 @@ type Planner struct {
 	// rendered system prompt. The server renders the text from outcome records.
 	lessonsBlock string
 
+	// focus selects the task workflow. Empty and db.TaskFocusSecurity keep the
+	// legacy security planner; db.TaskFocusPeopleOSINT switches to the
+	// code-owned OSINT prompt and tool allowlist.
+	focus string
+
 	// egressDenials reports the hosts the sandbox egress proxy refused (nil = off).
 	egressDenials func(taskID int64) []EgressDeniedHost
 
@@ -121,6 +126,9 @@ func (p *Planner) SetFactTraffic(FactTrafficLookup) {}
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
+
+// SetFocus selects the task workflow (empty/security = legacy behavior).
+func (p *Planner) SetFocus(focus string) { p.focus = focus }
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the planner system prompt. Read per round so the
@@ -755,12 +763,26 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
-	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultTools(p.workDir)...)
+	osint := isPeopleOSINTFocus(p.focus)
+	var base []actool.CoreTool
+	if osint {
+		// People-OSINT: graph/research tools only, plus file tools without
+		// Bash/MultiEdit/Glob/Grep. No network/asset/scope/finding tools.
+		base = append(tsx.OSINTPlannerTools(), defaultToolsExcept(p.workDir, "Bash", "MultiEdit", "Glob", "Grep")...)
+	} else {
+		// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
+		// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
+		base = append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultTools(p.workDir)...)
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
+	if osint {
+		// Filter after augmentation: DB-injected domain tools, MCP, and skills
+		// must not leak into an OSINT run. OSINT has no arbitrary WebFetch.
+		tools = filterOSINTPlannerTools(tools)
+		def = osintDeferredInfo(def)
+	}
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
 	// [this round's user input] (see input below); the system prompt keeps only the
 	// static planning body. Moving it out keeps the system prompt stable across rounds,
@@ -770,34 +792,62 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
 	overview, compactView := plannerOverviewData(ctx, tsx)
-	situational := plannerSituationalWithMode(triggers, storeTriggerLookup(ts), overview, env, compactView)
+	var situational string
+	if osint {
+		situational = osintPlannerSituational(triggers, storeTriggerLookup(ts), osintPlannerOverview(overview), env, compactView)
+	} else {
+		situational = plannerSituationalWithMode(triggers, storeTriggerLookup(ts), overview, env, compactView)
+	}
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
 	// instruction], so it only makes the final goal judgment and produces no new intents.
 	tc := taskClockFrom(ctx)
 	if tc.Final {
-		situational += "\n\n[Task endgame wrap-up (special instruction for this round, overriding the normal planning flow above)]: " + resolveTaskTimeoutWrapup("planner")
+		wrap := resolveTaskTimeoutWrapup("planner")
+		if osint {
+			wrap = osintPlannerTaskTimeoutPrompt
+		}
+		situational += "\n\n[Task endgame wrap-up (special instruction for this round, overriding the normal planning flow above)]: " + wrap
 	}
 	// Task budget (off by default, see budget.go): the remaining-budget line, and on
 	// the forced wrap-up round the budget wrap-up instruction. Empty without a budget.
-	situational += plannerBudgetBlock(ctx)
+	if osint {
+		if r := budgetRoundFrom(ctx); r.Line != "" || r.WrapUp {
+			if r.Line != "" {
+				situational += "\n\n" + r.Line
+			}
+			if r.WrapUp {
+				situational += "\n\n[Task budget wrap-up (special instruction for this round, overriding the normal planning flow above)]: " + osintPlannerBudgetWrapup
+			}
+		}
+	} else {
+		situational += plannerBudgetBlock(ctx)
+	}
 	// Coverage ledger (coverage-only): compact line each round; capped gap list on a
 	// wrap-up round. Its agent-reported gap lines are framed with this message's env.
 	budgetRound := budgetRoundFrom(ctx)
-	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
-	// Hosts the sandbox egress proxy refused, and which the operator approved since.
-	situational += p.egressDenialsBlock(taskID, env)
-	// Deterministic passive vulnerability leads from recorded traffic on declared scope hosts.
-	passiveBlock, passiveShown := p.passiveSignalsBlock(taskID, env)
-	situational += passiveBlock
+	var passiveShown []PassiveSignalSummary
+	if !osint {
+		situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
+		// Hosts the sandbox egress proxy refused, and which the operator approved since.
+		situational += p.egressDenialsBlock(taskID, env)
+		// Deterministic passive vulnerability leads from recorded traffic on declared scope hosts.
+		var passiveBlock string
+		passiveBlock, passiveShown = p.passiveSignalsBlock(taskID, env)
+		situational += passiveBlock
+	}
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystemWithMode(goal, p.workDir, taskDir, compactView)
+	sysBody := plannerSystemForFocus(p.focus, goal, p.workDir, taskDir, compactView)
 	constraints := ""
 	if p.wantConstraints() {
-		constraints = constraintBlock(ts)
+		if osint {
+			constraints = osintConstraintBlock(ts)
+		} else {
+			constraints = constraintBlock(ts)
+		}
 		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	}
 	system, boundary := deferredSystem(sysBody, def)
@@ -808,16 +858,30 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// MaxDuration to the remainder so a running planning round enters wrap-up when the
 	// task hits its deadline (timeout → task-timeout prompt; turns → per-run prompt).
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, p.runTimeout)
-	settle := wrapupSettlement("planner", nil)
-	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("planner", nil, clamped)
+	var settle *harness.Settlement
+	if osint {
+		settle = osintWrapupSettlement("planner", nil)
+		if tc.DeadlineUnix > 0 {
+			settle = osintWrapupSettlementForTask("planner", nil, clamped)
+		}
+	} else {
+		settle = wrapupSettlement("planner", nil)
+		if tc.DeadlineUnix > 0 {
+			settle = wrapupSettlementForTask("planner", nil, clamped)
+		}
 	}
 	observedProvider := &planningProvider{Provider: p.prov, budget: budgetRound.Meter}
+	runTools := tools
+	if !osint {
+		// OSINT has no arbitrary URL fetch: discovery uses the configured
+		// web_search backend and verification uses fixed public APIs.
+		runTools = withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert)
+	}
 	opts := agentcore.Options{
 		Provider:        observedProvider,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert), // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+		Tools:           runTools, // security: WebFetch routes through the recording proxy; every redirect hop is gated
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
@@ -877,22 +941,46 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// (heartbeat patrol / hint / resume etc.) → don't falsely claim "the graph
 	// changed"; instead prompt to review running intents in passing.
 	lead := "There were concrete changes just now (see [The actual changes that triggered this round] below); plan the next steps accordingly:"
+	if osint {
+		lead = "There are new public-source research updates (see [The actual changes that triggered this round] below); plan the next research steps accordingly:"
+	}
 	if len(triggers) == 0 {
 		lead = "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up — the graph may not have anything new. Review running intents in passing: steer_work the long-stalled or off-track ones to correct course, kill_work the ones whose whole direction is wrong to cut losses; then judge the goals and decide whether to add directions:"
+		if osint {
+			lead = "This round is a **scheduled research patrol (heartbeat)** with no concrete change signal. Review running research intents, correct or stop off-track work, then judge the research goals and decide whether another independent public-source direction is needed:"
+		}
 		// On a heartbeat/no-change wake-up, if the whole graph has no open or running
 		// intent at all → exploration has stalled (no worker running, no queued
 		// direction). Tell the planner explicitly and force it to add new directions
 		// this round, rather than spinning a round after only reviewing running intents.
 		if active, err := ts.HasRunnableOrRunningIntent(); err == nil && !active {
 			lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all** — no worker is running and no direction is queued; exploration has stalled. Dispatch useful non-duplicate authorized work or call report_planning_wait with real prerequisites; prove_goal is reserved for goals actually met:"
+			if osint {
+				lead = "This round is a **scheduled research patrol (heartbeat)** and there are no open or running research intents. Dispatch useful non-duplicate public-source research or call report_planning_wait with real prerequisites; prove_goal is reserved for research deliverables actually supported by observed tool output:"
+			}
 		}
 	}
-	input := plannerRoundInputWithClock(appendCompactPlannerLead(lead, compactView), situational, renderPlannerTodos(opts.Todos.List(), env), goal, constraints, tc)
+	if osint {
+		lead = appendOSINTCompactPlannerLead(lead, compactView)
+	} else {
+		lead = appendCompactPlannerLead(lead, compactView)
+	}
+	todos := renderPlannerTodos(opts.Todos.List(), env)
+	var input string
+	if osint {
+		input = osintPlannerRoundInputWithClock(lead, situational, todos, goal, constraints, tc)
+	} else {
+		input = plannerRoundInputWithClock(lead, situational, todos, goal, constraints, tc)
+	}
 	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and
 	// enters wrap-up in place (on the live ctx), so a stuck single round no longer
 	// bypasses wrap-up — no external hard-ctx backstop needed. ctx carries only
 	// pause / kill / shutdown.
-	input += "\n\n" + planningRoundContract
+	if osint {
+		input += "\n\n" + osintPlanningRoundContract
+	} else {
+		input += "\n\n" + planningRoundContract
+	}
 	var toolErrors []string
 	_, terminal, err := captureRun(ctx, opts, input,
 		func(r db.Activity) {

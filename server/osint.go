@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -262,38 +261,39 @@ func serializeOSINTWebSearch(fn osint.WebSearchFunc) osint.WebSearchFunc {
 	}
 }
 
-// osintCheck runs one public-account check. It is read-only: outbound requests
-// go to the configured search backend and the documented public APIs in package
-// osint, and the subject is never written to logs.
-func (s *Server) osintCheck(w http.ResponseWriter, r *http.Request) {
-	var subject osint.Subject
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&subject); err != nil {
-		writeErr(w, http.StatusBadRequest, "request body is not valid JSON: "+err.Error())
-		return
-	}
+// runOSINTCheck runs one public-account check for the agent-facing
+// people_osint_check tool. It is read-only: outbound requests go to the
+// configured search backend and the documented public APIs in package osint,
+// and the subject is never written to logs.
+func (s *Server) runOSINTCheck(ctx context.Context, subject osint.Subject, discover bool) (osint.Report, error) {
 	subject = osint.NormalizeSubject(subject)
 	if err := osint.ValidateSubject(subject); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	select {
-	case osintSemaphore <- struct{}{}:
-		defer func() { <-osintSemaphore }()
-	default:
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusTooManyRequests, "two OSINT checks are already running; try again shortly")
-		return
+		return osint.Report{}, err
 	}
 
-	searchSettings, searchErr := s.osintWebSearchConfig(r.Context())
+	var searchSettings osintWebSearchSettings
+	var searchErr error
+	if discover {
+		searchSettings, searchErr = s.osintWebSearchConfig(ctx)
+	} else {
+		searchSettings.SkipReason = "web-search discovery was disabled for this check"
+	}
 	checkTimeout := osintCheckTimeout
 	if searchSettings.Enabled && searchSettings.Config.Backend == deepSeekWebSearchBackend {
 		checkTimeout = osintDeepSeekCheckTimeout
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), checkTimeout)
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
+
+	// Agent workers may run concurrently. Wait for one of the two shared slots
+	// rather than failing the whole research intent; cancellation still wins.
+	select {
+	case osintSemaphore <- struct{}{}:
+		defer func() { <-osintSemaphore }()
+	case <-ctx.Done():
+		return osint.Report{}, ctx.Err()
+	}
+
 	checker := osint.NewChecker(osintHTTPClient)
 	checker.GitHubToken = strings.TrimSpace(os.Getenv("ARTEX_OSINT_GITHUB_TOKEN"))
 	switch {
@@ -310,7 +310,5 @@ func (s *Server) osintCheck(w http.ResponseWriter, r *http.Request) {
 	default:
 		checker.WebSearchSkip = searchSettings.SkipReason
 	}
-	report := checker.Check(ctx, subject)
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, report)
+	return checker.Check(ctx, subject), nil
 }

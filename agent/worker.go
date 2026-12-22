@@ -75,10 +75,13 @@ type Worker struct {
 	wireRuntime  WireRuntime       // live recorder/proxy resolver for wire tools (overrides static)
 	wireProxy    string            // operator global egress proxy for wire tools (empty = direct)
 	webSearch    WebSearchOpts     // web_search tool backend selection (off by default)
-	tx           *transcript.Store // raw LLM conversation persistence (nil = off)
-	window       int               // context window in tokens (for compaction)
-	windowFn     func() int        // optional dynamic task-chain minimum
-	maxTurns     int               // max agent turns per run (0 = unlimited)
+	// focus selects the task workflow. Empty/security keep the legacy worker;
+	// people_osint switches to the code-owned OSINT prompt/tool allowlist.
+	focus    string
+	tx       *transcript.Store // raw LLM conversation persistence (nil = off)
+	window   int               // context window in tokens (for compaction)
+	windowFn func() int        // optional dynamic task-chain minimum
+	maxTurns int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -190,6 +193,16 @@ func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, w
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
 }
 
+// AddExtraTool appends a host-provided tool to the worker's per-run tool set.
+// The server uses it to inject people_osint_check for OSINT workers; the
+// OSINT allowlist still decides whether the tool is visible.
+func (w *Worker) AddExtraTool(t actool.CoreTool) {
+	if t == nil {
+		return
+	}
+	w.extraTools = append(w.extraTools, t)
+}
+
 // defaultToolsExcept returns defaultTools(base) minus the named tools (by
 // CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
 func defaultToolsExcept(base string, exclude ...string) []actool.CoreTool {
@@ -239,6 +252,9 @@ func (w *Worker) SetWireRuntime(rt WireRuntime) { w.wireRuntime = rt }
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
+
+// SetFocus selects the task workflow (empty/security = legacy behavior).
+func (w *Worker) SetFocus(focus string) { w.focus = focus }
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
@@ -725,16 +741,26 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if swn := seedWriteNotifyFrom(ctx); swn != nil {
 		tsx.SetNotify(swn)
 	} // when report_finding lands, wake the planner on the spot with "which intent + finding"
-	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
-	// then augment with the agent's visible skills/MCP. During the SDK settlement
-	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
-	base := append(tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools())), w.extraTools...)
-	base = withWireTools(ctx, tsx, base)
-	// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit,
-	// searching goes through Bash(grep/find) — narrowing the tool surface and reducing
-	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
-	// are kept as usual.
-	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
+	osint := isPeopleOSINTFocus(w.focus)
+	var base []actool.CoreTool
+	if osint {
+		// People-OSINT: graph/record tools + server-injected extras (the
+		// people_osint_check tool) + file tools without Bash/MultiEdit/Glob/Grep.
+		// No wire, network, asset, finding, lease, credential, or scanner tools.
+		base = append(tsx.OSINTWorkerTools(), w.extraTools...)
+		base = append(base, defaultToolsExcept(w.workDir, "Bash", "MultiEdit", "Glob", "Grep")...)
+	} else {
+		// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
+		// then augment with the agent's visible skills/MCP. During the SDK settlement
+		// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
+		base = append(tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools())), w.extraTools...)
+		base = withWireTools(ctx, tsx, base)
+		// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit,
+		// searching goes through Bash(grep/find) — narrowing the tool surface and reducing
+		// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
+		// are kept as usual.
+		base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	// Worker-only loop guards: the failure-loop guard pauses the intent for
 	// operator input after three identical deterministic tool failures (#894);
@@ -750,6 +776,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
+	if osint {
+		// Filter after augmentation: DB-injected domain tools, MCP, and skills
+		// must not leak in. people_osint_check (server-injected) and the
+		// Read/Write/Edit/LS/sleep file tools are allowlisted. OSINT has no
+		// arbitrary WebFetch; discovery/verification use web_search and the
+		// fixed public-API checker.
+		tools = filterOSINTWorkerTools(tools)
+		def = osintDeferredInfo(def)
+	}
 
 	// The intent is the worker's [sole duty, an invariant across the whole run] → it
 	// goes into the system prompt together with the launch instruction and the raw
@@ -784,16 +819,24 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			overview += brief
 		}
 	}
-	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	staticPart, dynamicTail := workerSystemPartsForFocus(w.focus, w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	dynamicTail += frameLessonsBlock(w.lessonsBlock)
 	if w.wantConstraints() {
-		dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
+		if osint {
+			dynamicTail += osintConstraintBlock(ts)
+		} else {
+			dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
+		}
 	}
 	// intent block → launch instruction in the system tail; intent-anchored assets
 	// carry target-influenced fields (PageTitle, Description, etc.) and go into
 	// the launch user message inside workerEnv's data envelope (#124).
-	dynamicTail += renderIntentTask(intent)
-	if as != nil {
+	if osint {
+		dynamicTail += renderOSINTIntentTask(intent)
+	} else {
+		dynamicTail += renderIntentTask(intent)
+	}
+	if as != nil && !osint {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
 				if block := renderWorkerIntentAssets(assets, workerEnv); block != "" {
@@ -817,14 +860,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	if frontier := tsx.workerCoverageFrontierBlock(workerEnv); frontier != "" {
-		if strings.TrimSpace(overview) == "" {
-			overview = workerEnv.intro() + frontier
-		} else {
-			overview += frontier
+	if !osint {
+		if frontier := tsx.workerCoverageFrontierBlock(workerEnv); frontier != "" {
+			if strings.TrimSpace(overview) == "" {
+				overview = workerEnv.intro() + frontier
+			} else {
+				overview += frontier
+			}
 		}
 	}
-	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
+	if osint {
+		dynamicTail += "\n\nStart executing the research intent above: do only it, record evidence-backed facts with the correct source/confidence, stop when done."
+	} else {
+		dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
+	}
 	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
@@ -834,15 +883,29 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		effBudget = seedCap
 	}
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, effBudget)
-	settle := wrapupSettlement("worker", []string{"Bash", "shell_open", "shell_send"})
-	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("worker", []string{"Bash", "shell_open", "shell_send"}, clamped)
+	var settle *harness.Settlement
+	if osint {
+		settle = osintWrapupSettlement("worker", []string{"Bash", "shell_open", "shell_send"})
+		if tc.DeadlineUnix > 0 {
+			settle = osintWrapupSettlementForTask("worker", []string{"Bash", "shell_open", "shell_send"}, clamped)
+		}
+	} else {
+		settle = wrapupSettlement("worker", []string{"Bash", "shell_open", "shell_send"})
+		if tc.DeadlineUnix > 0 {
+			settle = wrapupSettlementForTask("worker", []string{"Bash", "shell_open", "shell_send"}, clamped)
+		}
+	}
+	runTools := tools
+	if !osint {
+		// OSINT has no arbitrary URL fetch: discovery uses the configured
+		// web_search backend and verification uses fixed public APIs.
+		runTools = withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert)
 	}
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert),
+		Tools:           runTools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
@@ -918,7 +981,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// launch sentence so the first turn isn't an empty user message.
 	input := overview
 	if strings.TrimSpace(input) == "" {
-		input = "Start executing the intent claimed in system: do only it, produce only facts, assets, findings, stop when done."
+		if osint {
+			input = "Start executing the research intent claimed in system: do only it, record evidence-backed facts with the correct source/confidence, stop when done."
+		} else {
+			input = "Start executing the intent claimed in system: do only it, produce only facts, assets, findings, stop when done."
+		}
 	}
 	if limits := workerRunLimitsLine(ctx, maxDur, opts.MaxTurns); limits != "" {
 		input += "\n\n" + limits

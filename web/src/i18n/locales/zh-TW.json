@@ -3029,5 +3029,12 @@
   "Sources": "Sources",
   "Usernames": "Usernames",
   "Weak": "Weak",
-  "Who should be checked?": "Who should be checked?"
+  "Who should be checked?": "Who should be checked?",
+  "Task focus": "Task focus",
+  "Security assessment": "Security assessment",
+  "Subject and context": "Subject and context",
+  "Enter only explicit authorized identifiers (name, email, usernames, employer, location)": "Enter only explicit authorized identifiers (name, email, usernames, employer, location)",
+  "Research objective": "Research objective",
+  "Identify publicly discoverable accounts and summarize corroborated exposure with source links and confidence": "Identify publicly discoverable accounts and summarize corroborated exposure with source links and confidence",
+  "Timeout · Heartbeat": "Timeout · Heartbeat"
 }

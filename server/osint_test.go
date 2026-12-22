@@ -2,15 +2,15 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/osint"
 )
 
@@ -178,24 +178,43 @@ func TestSerializeOSINTWebSearchHonorsCancellation(t *testing.T) {
 	}
 }
 
-func TestOSINTCheckRejectsBadRequests(t *testing.T) {
-	s := &Server{}
-	cases := []struct {
-		body string
-		want int
-	}{
-		{`{`, http.StatusBadRequest},
-		{`{}`, http.StatusBadRequest},
-		{`{"email":"not-an-email"}`, http.StatusBadRequest},
-		{`{"usernames":["bad user"]}`, http.StatusBadRequest},
-		{`{"name":"Alice","unknown":true}`, http.StatusBadRequest},
+func TestPeopleOSINTCheckDeclaresNoTarget(t *testing.T) {
+	input := []byte(`{"email":"alice@example.com","usernames":["alice"],"company":"Example"}`)
+	if got := intercept.ExtractTargets(peopleOSINTCheckToolName, input); len(got) != 0 {
+		t.Fatalf("people_osint_check declared network targets: %+v", got)
 	}
-	for _, tc := range cases {
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, "/api/osint/check", strings.NewReader(tc.body))
-		s.osintCheck(w, r)
-		if w.Code != tc.want {
-			t.Errorf("body %q: code = %d, want %d (%s)", tc.body, w.Code, tc.want, w.Body.String())
+}
+
+func TestRunOSINTCheckRejectsInvalidSubject(t *testing.T) {
+	s := &Server{}
+	if _, err := s.runOSINTCheck(context.Background(), osint.Subject{}, true); err == nil {
+		t.Fatal("empty subject was accepted")
+	}
+	if _, err := s.runOSINTCheck(context.Background(), osint.Subject{Email: "not-an-email"}, false); err == nil {
+		t.Fatal("invalid email was accepted")
+	}
+}
+
+func TestPeopleOSINTCheckToolRejectsBadInput(t *testing.T) {
+	s := &Server{}
+	tool := s.peopleOSINTCheckTool()
+	if tool.Name() != peopleOSINTCheckToolName {
+		t.Fatalf("tool name = %q, want %q", tool.Name(), peopleOSINTCheckToolName)
+	}
+	cases := []string{
+		`{`,
+		`{}`,
+		`{"email":"not-an-email"}`,
+		`{"usernames":["bad user"]}`,
+		`{"name":"Alice","unknown":true}`,
+	}
+	for _, input := range cases {
+		res, err := tool.Call(context.Background(), json.RawMessage(input), nil)
+		if err != nil {
+			t.Fatalf("input %q: unexpected transport error: %v", input, err)
+		}
+		if !res.IsError {
+			t.Errorf("input %q: expected a tool error, got %q", input, res.Flatten())
 		}
 	}
 }

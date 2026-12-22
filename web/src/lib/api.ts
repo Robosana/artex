@@ -81,8 +81,6 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
-  OsintReport,
-  OsintSubject,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -112,6 +110,7 @@ import type {
   TaskCredential,
   TaskCredentialInput,
   TaskEgressGrant,
+  TaskFocus,
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
@@ -442,14 +441,16 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    taskFocus?: TaskFocus;
     taskMode?: "goal" | "coverage";
     coverageProfile?: CoverageProfile;
     interceptRules?: AssetInterceptRuleInput[];
     credentials?: TaskCredentialInput[];
     targetGate?: boolean; // omitted = backend default (on for scoped tasks); false = explicit opt-out
     turbo?: boolean; // omitted = off
-  }) =>
-    post<Task>("/tasks", {
+  }) => {
+    const peopleOsint = input.taskFocus === "people_osint";
+    return post<Task>("/tasks", {
       name: input.name ?? "",
       category_id: input.categoryId ?? null,
       description: input.description,
@@ -461,14 +462,16 @@ export const api = {
       timeout_seconds: input.timeoutSeconds ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
-      coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
-      task_mode: input.taskMode, // undefined is dropped by JSON.stringify: backend defaults to "goal"
-      coverage_profile: input.taskMode === "coverage" ? input.coverageProfile : undefined,
-      intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
-      credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
-      target_gate: input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
-      turbo: input.turbo, // undefined is dropped by JSON.stringify, so an untouched form sends the same payload as before
-    }),
+      coverage_enabled: peopleOsint ? false : (input.coverageEnabled ?? true), // People OSINT never uses asset coverage
+      task_focus: input.taskFocus ?? "security",
+      task_mode: peopleOsint ? undefined : input.taskMode, // undefined is dropped by JSON.stringify: backend defaults to "goal"
+      coverage_profile: !peopleOsint && input.taskMode === "coverage" ? input.coverageProfile : undefined,
+      intercept_rules: peopleOsint ? undefined : (input.interceptRules ?? []), // task-level asset interception rules
+      credentials: peopleOsint ? undefined : (input.credentials ?? []), // test accounts declared at creation; an empty password = the agent generates and records it (#3)
+      target_gate: peopleOsint ? false : input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
+      turbo: peopleOsint ? false : input.turbo, // undefined is dropped by JSON.stringify, so an untouched form sends the same payload as before
+    });
+  },
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   setTaskTargetGate: (id: string, targetGate: boolean) => patch<Task>(`/tasks/${id}`, { target_gate: targetGate }),
@@ -1292,8 +1295,6 @@ export const api = {
       `/chat-bridges/${encodeURIComponent(kind)}/test`,
     ),
 
-  // ---- People OSINT (public-account exposure check) ----
-  osintCheck: (subject: OsintSubject) => post<OsintReport>(`/osint/check`, subject),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
     const r = await apiFetch(`/report${tq(task)}`);

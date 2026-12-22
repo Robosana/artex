@@ -4,6 +4,8 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Ambiguity gate (ouroboros take, #99): a task goal must name a concrete target
@@ -39,4 +41,21 @@ func goalGateCheck(goal string) error {
 		return nil
 	}
 	return errors.New("goal names no target: include the URL/host/IP/path under test (or the literal marker [targetless] for target-less analysis tasks) so workers cannot be dispatched against an unrelated asset")
+}
+
+// taskGoalGateCheck applies the focus-appropriate creation gate. People-OSINT
+// goals name a research objective, not a network target, so the security
+// URL/host requirement must not reject them.
+func taskGoalGateCheck(focus, goal string) error {
+	if focus == db.TaskFocusPeopleOSINT {
+		g := strings.TrimSpace(goal)
+		if len(g) < 20 {
+			return errors.New("OSINT objective is too short: describe the public-account or exposure research you want and what the report should contain")
+		}
+		if len(g) > 4000 {
+			return errors.New("OSINT objective is too long (max 4000 chars)")
+		}
+		return nil
+	}
+	return goalGateCheck(goal)
 }

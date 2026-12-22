@@ -32,6 +32,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -81,6 +82,9 @@ const TABS = [
   { value: "intercept", label: t("Interception approval") },
   { value: "report", label: t("Report") },
 ];
+
+// People OSINT tasks only expose the research-oriented subset of the detail tabs.
+const OSINT_TABS = TABS.filter((tab) => ["sessions", "overview", "graph", "broadcast", "report"].includes(tab.value));
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -250,10 +254,12 @@ function TaskDetailInner() {
   const id = searchParams.get("id") ?? "";
   const [state, dispatch] = React.useReducer(taskDetailReducer, initialTaskDetailState);
   const { task, paused, loaded } = state.detail;
+  const isPeopleOsint = task?.task_focus === "people_osint";
+  const visibleTabs = isPeopleOsint ? OSINT_TABS : TABS;
   const [tab, setTab] = useQueryState(
     "tab",
     "sessions",
-    TABS.map((tab) => tab.value),
+    visibleTabs.map((tab) => tab.value),
   );
   const { pendingSummary, profiles } = state;
   const interceptPendingCount = pendingSummary.total;
@@ -456,6 +462,7 @@ function TaskDetailInner() {
           <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
             {task.name || task.description}
           </h1>
+          {isPeopleOsint && <Badge variant="secondary">{t("People OSINT")}</Badge>}
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
@@ -540,7 +547,7 @@ function TaskDetailInner() {
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
-            {TABS.map((tabItem) => (
+            {visibleTabs.map((tabItem) => (
               <TabsTrigger key={tabItem.value} value={tabItem.value}>
                 {tabItem.label}
                 {tabItem.value === "intercept" && interceptPendingCount > 0 && (
