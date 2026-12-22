@@ -1,12 +1,13 @@
 // Package osint checks what public profile data and accounts are findable for
-// a person. It uses only documented, unauthenticated public APIs: it does not
-// log in, bypass access controls, scrape search engines or query breach
-// corpora.
+// a person. It uses documented, unauthenticated public APIs and, when enabled,
+// ARTEX's configured web-search backend for discovery only. It does not log in,
+// bypass access controls, scrape search engines itself or query breach corpora.
 //
 // Results are leads, not proof of identity. A username on one site is weak
 // evidence; a match becomes "likely" only when independent attributes (a
 // supplied email, a matching name, location, company, or a cross-link between
-// profiles) corroborate it. The report always carries that caveat.
+// profiles) corroborate it. Search snippets are never treated as confirmation.
+// The report always carries that caveat.
 package osint
 
 import (
@@ -34,7 +35,7 @@ type Account struct {
 	Source      string   `json:"source"`
 	Username    string   `json:"username,omitempty"`
 	DisplayName string   `json:"display_name,omitempty"`
-	URL         string   `json"url"`
+	URL         string   `json:"url"`
 	AvatarURL   string   `json:"avatar_url,omitempty"`
 	Bio         string   `json:"bio,omitempty"`
 	Location    string   `json:"location,omitempty"`

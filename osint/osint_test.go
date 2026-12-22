@@ -250,3 +250,13 @@ func TestMatchName(t *testing.T) {
 		t.Fatal("different names matched")
 	}
 }
+
+func TestAccountJSONUsesFrontendFieldNames(t *testing.T) {
+	body, err := json.Marshal(Account{Source: "github", URL: "https://github.com/alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"url":"https://github.com/alice"`) {
+		t.Fatalf("account JSON = %s, want lowercase url field", body)
+	}
+}

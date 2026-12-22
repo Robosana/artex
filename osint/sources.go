@@ -17,6 +17,8 @@ func baseFor(c candidate) (int, []string) {
 		return 35, []string{"username is derived from the supplied email"}
 	case "name":
 		return 30, []string{"username is derived from the supplied name"}
+	case webSearchOrigin:
+		return 15, []string{webSearchEvidence}
 	}
 	return 10, nil
 }

@@ -270,10 +270,13 @@ export default function OsintPage() {
             </CardHeader>
             <CardContent className="flex flex-wrap gap-2">
               {report.sources.map((source) => (
-                <Badge key={source.source} variant={source.status === "error" ? "destructive" : "outline"}>
-                  {source.source}: {source.status}
-                  {source.status === "ok" ? ` (${source.found})` : ""}
-                </Badge>
+                <div key={source.source} className="flex flex-wrap items-center gap-2">
+                  <Badge variant={source.status === "error" ? "destructive" : "outline"}>
+                    {source.source}: {source.status}
+                    {source.status === "ok" ? ` (${source.found})` : ""}
+                  </Badge>
+                  {source.message && <span className="text-muted-foreground text-xs">{source.message}</span>}
+                </div>
               ))}
             </CardContent>
           </Card>

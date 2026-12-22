@@ -39,13 +39,19 @@ func DefaultEndpoints() Endpoints {
 }
 
 // Checker runs a check. Client must be set; the server supplies a guarded
-// client, tests a local one.
+// client, tests a local one. WebSearch is optional: when set, ARTEX's configured
+// web-search backend supplies discovery leads that are verified through the
+// structured sources. WebSearchSkip records why discovery is unavailable.
 type Checker struct {
-	Client        *http.Client
-	Endpoints     Endpoints
-	GitHubToken   string
-	MaxCandidates int
-	Now           func() time.Time
+	Client           *http.Client
+	Endpoints        Endpoints
+	GitHubToken      string
+	MaxCandidates    int
+	MaxWebCandidates int
+	WebSearch        WebSearchFunc
+	WebSearchSkip    string
+	WebSearchTimeout time.Duration
+	Now              func() time.Time
 }
 
 // NewChecker returns a checker with production defaults.
@@ -54,10 +60,12 @@ func NewChecker(client *http.Client) *Checker {
 		client = http.DefaultClient
 	}
 	return &Checker{
-		Client:        client,
-		Endpoints:     DefaultEndpoints(),
-		MaxCandidates: 8,
-		Now:           time.Now,
+		Client:           client,
+		Endpoints:        DefaultEndpoints(),
+		MaxCandidates:    8,
+		MaxWebCandidates: defaultWebSearchLeads,
+		WebSearchTimeout: webSearchTimeout,
+		Now:              time.Now,
 	}
 }
 
@@ -128,34 +136,71 @@ func (c *Checker) Check(ctx context.Context, subject Subject) Report {
 		candidates = candidates[:c.MaxCandidates]
 	}
 
+	webStatus := SourceStatus{Source: webSearchSource}
+	discovery := webDiscovery{bySource: map[string][]candidate{}}
+	showWebStatus := false
+	switch {
+	case c.WebSearch != nil:
+		showWebStatus = true
+		webStatus.Status = "ok"
+		discovery = c.discoverWeb(ctx, subject)
+		if discovery.succeeded == 0 && discovery.failures > 0 {
+			webStatus.Status = "error"
+			webStatus.Message = safeError(discovery.err)
+		} else {
+			webStatus.Message = discovery.statusMessage()
+			if discovery.failures > 0 {
+				report.Warnings = append(report.Warnings, "Some web-search queries failed; results may be incomplete.")
+			}
+		}
+		report.Warnings = append(report.Warnings, "ARTEX's configured web search was used for discovery; only profiles confirmed by public APIs are listed.")
+	case c.WebSearchSkip != "":
+		showWebStatus = true
+		webStatus.Status = "skipped"
+		webStatus.Message = c.WebSearchSkip
+	}
+
 	sources := []struct {
 		name string
-		run  func(context.Context) ([]Account, error)
+		run  func(context.Context, []candidate) ([]Account, error)
 		skip string
 	}{
-		{name: "github", run: func(ctx context.Context) ([]Account, error) { return c.github(ctx, subject, candidates) }},
-		{name: "gitlab", run: func(ctx context.Context) ([]Account, error) { return c.gitlab(ctx, subject, candidates) }},
-		{name: "keybase", run: func(ctx context.Context) ([]Account, error) { return c.keybase(ctx, subject, candidates) }},
-		{name: "hackernews", run: func(ctx context.Context) ([]Account, error) { return c.hackerNews(ctx, subject, candidates) }},
-		{name: "reddit", run: func(ctx context.Context) ([]Account, error) { return c.reddit(ctx, subject, candidates) }},
-		{name: "gravatar", run: func(ctx context.Context) ([]Account, error) { return c.gravatar(ctx, subject) }, skip: skipReason(subject.Email == "", "no email supplied")},
+		{name: "github", run: func(ctx context.Context, cand []candidate) ([]Account, error) {
+			return c.github(ctx, subject, cand)
+		}},
+		{name: "gitlab", run: func(ctx context.Context, cand []candidate) ([]Account, error) {
+			return c.gitlab(ctx, subject, cand)
+		}},
+		{name: "keybase", run: func(ctx context.Context, cand []candidate) ([]Account, error) {
+			return c.keybase(ctx, subject, cand)
+		}},
+		{name: "hackernews", run: func(ctx context.Context, cand []candidate) ([]Account, error) {
+			return c.hackerNews(ctx, subject, cand)
+		}},
+		{name: "reddit", run: func(ctx context.Context, cand []candidate) ([]Account, error) {
+			return c.reddit(ctx, subject, cand)
+		}},
+		{name: "gravatar", run: func(ctx context.Context, _ []candidate) ([]Account, error) {
+			return c.gravatar(ctx, subject)
+		}, skip: skipReason(subject.Email == "", "no email supplied")},
 	}
 
 	results := make(chan sourceResult, len(sources))
 	var wg sync.WaitGroup
 	for _, src := range sources {
+		sourceCandidates := mergeCandidates(candidates, discovery.bySource[src.name])
 		if src.skip != "" {
 			results <- sourceResult{name: src.name, skipped: src.skip}
 			continue
 		}
 		wg.Add(1)
-		go func(name string, run func(context.Context) ([]Account, error)) {
+		go func(name string, run func(context.Context, []candidate) ([]Account, error), cand []candidate) {
 			defer wg.Done()
 			sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			accounts, err := run(sctx)
+			accounts, err := run(sctx, cand)
 			results <- sourceResult{name: name, accounts: accounts, err: err}
-		}(src.name, src.run)
+		}(src.name, src.run, sourceCandidates)
 	}
 	wg.Wait()
 	close(results)
@@ -171,7 +216,6 @@ func (c *Checker) Check(ctx context.Context, subject Subject) Report {
 		report.Sources = append(report.Sources, status)
 		report.Accounts = append(report.Accounts, res.accounts...)
 	}
-	sort.Slice(report.Sources, func(i, j int) bool { return report.Sources[i].Source < report.Sources[j].Source })
 
 	report.Accounts = dedupeAccounts(report.Accounts)
 	crossLink(report.Accounts)
@@ -179,6 +223,16 @@ func (c *Checker) Check(ctx context.Context, subject Subject) Report {
 		report.Accounts[i].Confidence = confidence(report.Accounts[i].Score)
 	}
 	sortAccounts(report.Accounts)
+
+	if showWebStatus {
+		for _, account := range report.Accounts {
+			if hasEvidence(account.Evidence, webSearchEvidence) {
+				webStatus.Found++
+			}
+		}
+		report.Sources = append(report.Sources, webStatus)
+	}
+	sort.Slice(report.Sources, func(i, j int) bool { return report.Sources[i].Source < report.Sources[j].Source })
 
 	if subject.Email == "" {
 		report.Warnings = append(report.Warnings, "No email supplied; Gravatar and email search were skipped.")
