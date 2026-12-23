@@ -685,13 +685,13 @@ func (s *Server) webSearchFor(key string) agent.WebSearchOpts {
 	return o
 }
 
-// taskWebSearchFor resolves web search for a task agent. People-OSINT research
-// depends on ARTEX's configured built-in search for discovery, so it uses the
-// global backend/credentials even when the generic per-agent web_search toggle
-// is off. A globally disabled or incomplete backend still stays disabled.
+// taskWebSearchFor resolves direct SDK web_search for a task agent. People-OSINT
+// keeps that tool off: discovery is performed inside people_osint_check, which
+// uses ARTEX's configured search backend without exposing an arbitrary-query
+// tool to the research agents. Security tasks keep the per-agent toggle.
 func (s *Server) taskWebSearchFor(t *Task, key string) agent.WebSearchOpts {
 	if t != nil && t.TaskFocus == db.TaskFocusPeopleOSINT {
-		return s.m.WebSearchOpts()
+		return agent.WebSearchOpts{}
 	}
 	return s.webSearchFor(key)
 }
@@ -5635,6 +5635,49 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 	}
 }
 
+// osintPublicAPIFactIDs marks only facts whose recorded provenance activity is
+// a people_osint_check result. A generic web search or local file read must not
+// be presented as structured public-API verification.
+func (s *Server) osintPublicAPIFactIDs(t *Task, facts []*db.Node) (map[int64]bool, error) {
+	activityFacts := make(map[int64][]int64)
+	for _, n := range facts {
+		if n == nil {
+			continue
+		}
+		var p struct {
+			Source     string `json:"source"`
+			Confidence string `json:"confidence"`
+			Provenance string `json:"provenance"`
+			ActivityID int64  `json:"provenance_activity_id"`
+		}
+		if json.Unmarshal(n.Payload, &p) != nil {
+			continue
+		}
+		source := strings.ToLower(strings.TrimSpace(p.Source))
+		confidence := strings.ToLower(strings.TrimSpace(p.Confidence))
+		provenance := strings.ToLower(strings.TrimSpace(p.Provenance))
+		if source != "tool_output" || confidence != "observed" || provenance != "recorded_activity" || p.ActivityID <= 0 {
+			continue
+		}
+		activityFacts[p.ActivityID] = append(activityFacts[p.ActivityID], n.ID)
+	}
+	activityIDs := make([]int64, 0, len(activityFacts))
+	for id := range activityFacts {
+		activityIDs = append(activityIDs, id)
+	}
+	matches, err := t.Store.ToolResultsMatchingTool(activityIDs, peopleOSINTCheckToolName)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]bool)
+	for activityID := range matches {
+		for _, factID := range activityFacts[activityID] {
+			out[factID] = true
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
@@ -5654,9 +5697,19 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, "report unavailable: could not load research goals, retry")
 			return
 		}
+		publicAPIFacts, err := s.osintPublicAPIFactIDs(t, facts)
+		if err != nil {
+			log.Printf("[report] task=%s OSINT provenance: %v", t.ID, err)
+			writeErr(w, 500, "report unavailable: could not verify research evidence, retry")
+			return
+		}
+		title := strings.TrimSpace(t.Name)
+		if title == "" {
+			title = t.Description
+		}
 		md := report.OSINTMarkdown(report.OSINTInput{
-			Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-			Facts: facts, Goals: goals,
+			Title: title, Goal: t.Goal, GeneratedAt: time.Now(),
+			Facts: facts, Goals: goals, PublicAPIFactIDs: publicAPIFacts,
 		})
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.WriteHeader(200)

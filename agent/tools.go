@@ -1491,22 +1491,31 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
-	if isPeopleOSINTFocus(t.focus) && len(it.AssetIDs) > 0 {
-		return 0, fmt.Errorf("asset_ids are not valid for People OSINT research intents; use only the operator-supplied research subject")
+	osint := isPeopleOSINTFocus(t.focus)
+	if osint {
+		hypothesis := strings.TrimSpace(string(it.HypothesisID))
+		if len(it.AssetIDs) > 0 || it.NotBefore != "" || (hypothesis != "" && hypothesis != "null") ||
+			it.NewEvidence != "" || it.ReopenReason != "" || len(it.Gains) > 0 || len(it.Consumes) > 0 || it.WaitForLease {
+			return 0, fmt.Errorf("People OSINT intents accept only summary, parent_ids and priority")
+		}
 	}
-	if err := t.checkClosedHypothesis(it); err != nil {
-		return 0, err
-	}
-	if err := t.checkActiveLeaseForNewIntent(it); err != nil {
-		return 0, err
-	}
-	gateWarn, err := t.checkGateConstantIntent(it)
-	if err != nil {
-		return 0, err
-	}
-	capWarn, err := t.checkIntentCapabilities(it)
-	if err != nil {
-		return 0, err
+	var gateWarn, capWarn string
+	if !osint {
+		if err := t.checkClosedHypothesis(it); err != nil {
+			return 0, err
+		}
+		if err := t.checkActiveLeaseForNewIntent(it); err != nil {
+			return 0, err
+		}
+		var err error
+		gateWarn, err = t.checkGateConstantIntent(it)
+		if err != nil {
+			return 0, err
+		}
+		capWarn, err = t.checkIntentCapabilities(it)
+		if err != nil {
+			return 0, err
+		}
 	}
 	// Validate anchors first (before creating the node, so a bad anchor leaves no orphan intent).
 	parents := pidList(it.ParentIDs)
@@ -1900,6 +1909,15 @@ func (t *ToolSet) validateGoalEvidenceNode(ctx context.Context, goal int64, evid
 		}
 		if !okAct {
 			return fmt.Sprintf("prove_goal refused (fail-closed): fact %d is not backed by a matching recorded activity in this task. Goal %d stays open.", ev, goal)
+		}
+		if isPeopleOSINTFocus(t.focus) {
+			okTool, err := t.ts.ToolResultMatchesTool(actID, osintCheckToolName)
+			if err != nil {
+				return fmt.Sprintf("prove_goal refused (fail-closed): fact %d tool verification unavailable (%v). Goal %d stays open.", ev, err, goal)
+			}
+			if !okTool {
+				return fmt.Sprintf("prove_goal refused: People OSINT goal %d requires evidence from people_osint_check; fact %d is tied to a different tool.", goal, ev)
+			}
 		}
 		// Every evidence line of a tool_output fact must be in the tool
 		// result it is tied to, checked again here so a fact stored
@@ -2389,6 +2407,9 @@ func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64) (int6
 		if len(it.Grants) > 0 {
 			return 0, factNegationAudit{}, fmt.Errorf("capability grants are not valid on People OSINT facts")
 		}
+		if strings.TrimSpace(it.TestDimension) != "" || it.ObservationScope != nil {
+			return 0, factNegationAudit{}, fmt.Errorf("security test dimensions and observation scopes are not valid on People OSINT facts")
+		}
 	}
 	source, err := normalizeFactSource(it.Source)
 	if err != nil {
@@ -2417,6 +2438,15 @@ func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64) (int6
 	// so prove_goal refuses it even if the model labelled it observed.
 	confidence := strings.TrimSpace(it.Confidence)
 	prov, provActivity, provNote := t.factProvenance(source, it.Evidence, intent)
+	if isPeopleOSINTFocus(t.focus) && source == factSourceToolOutput && prov == factProvenanceRecorded {
+		okTool, err := t.ts.ToolResultMatchesTool(provActivity, osintCheckToolName)
+		if err != nil {
+			return 0, factNegationAudit{}, fmt.Errorf("could not verify people_osint_check provenance: %w", err)
+		}
+		if !okTool {
+			return 0, factNegationAudit{}, fmt.Errorf("People OSINT tool_output facts must quote people_osint_check output; record web or contextual claims as third_party_intel")
+		}
+	}
 	if prov == factProvenanceUnverified {
 		if source == factSourceTargetResponse || source == factSourceToolOutput || source == factSourceOperatorInput {
 			source = factSourceInference

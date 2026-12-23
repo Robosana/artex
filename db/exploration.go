@@ -2210,6 +2210,45 @@ WHERE exploration_id=$1 AND id=$2 AND `+authoritativeToolResultFilter, s.expID, 
 	return EvidenceLinesIn(detail, quoted) || EvidenceLinesIn(summary, quoted), nil
 }
 
+// ToolResultMatchesTool reports whether activityID is an authoritative
+// tool_result of THIS exploration produced by the named tool. OSINT goal proof
+// uses it to require structured public-API evidence rather than accepting any
+// tool output (for example a generic web search or a local file read).
+func (s *ExplorationStore) ToolResultMatchesTool(activityID int64, tool string) (bool, error) {
+	tool = strings.TrimSpace(tool)
+	if activityID <= 0 || tool == "" {
+		return false, nil
+	}
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM activity
+WHERE exploration_id=$1 AND id=$2 AND tool=$3 AND `+authoritativeToolResultFilter+`)`, s.expID, activityID, tool).Scan(&ok)
+	return ok, err
+}
+
+// ToolResultsMatchingTool is the batch form of ToolResultMatchesTool. It keeps
+// report generation from issuing one query per fact.
+func (s *ExplorationStore) ToolResultsMatchingTool(activityIDs []int64, tool string) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	tool = strings.TrimSpace(tool)
+	if len(activityIDs) == 0 || tool == "" {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT id FROM activity
+WHERE exploration_id=$1 AND id = ANY($2::bigint[]) AND tool=$3 AND `+authoritativeToolResultFilter, s.expID, activityIDs, tool)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // toolInput is the text of a recorded tool call's input.
 type toolInput struct {
 	id   int64

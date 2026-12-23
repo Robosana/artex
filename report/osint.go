@@ -19,14 +19,20 @@ type OSINTInput struct {
 	GeneratedAt time.Time
 	Facts       []*db.Node
 	Goals       []*db.Node
+	// PublicAPIFactIDs identifies facts whose provenance activity was verified
+	// as a people_osint_check tool result. Only these are structured public-API
+	// observations; other tool_output is contextual at best.
+	PublicAPIFactIDs map[int64]bool
 }
 
 type osintFact struct {
+	ID         int64
 	Summary    string
 	Detail     string
 	Evidence   string
 	Source     string
 	Confidence string
+	Provenance string
 	Outcome    string
 	CreatedAt  time.Time
 }
@@ -38,15 +44,18 @@ func parseOSINTFact(n *db.Node) osintFact {
 		Evidence   string `json:"evidence"`
 		Source     string `json:"source"`
 		Confidence string `json:"confidence"`
+		Provenance string `json:"provenance"`
 		Outcome    string `json:"outcome"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
 	return osintFact{
+		ID:         n.ID,
 		Summary:    strings.TrimSpace(p.Summary),
 		Detail:     strings.TrimSpace(p.Detail),
 		Evidence:   strings.TrimSpace(p.Evidence),
-		Source:     strings.TrimSpace(p.Source),
-		Confidence: strings.TrimSpace(p.Confidence),
+		Source:     strings.ToLower(strings.TrimSpace(p.Source)),
+		Confidence: strings.ToLower(strings.TrimSpace(p.Confidence)),
+		Provenance: strings.ToLower(strings.TrimSpace(p.Provenance)),
 		Outcome:    strings.TrimSpace(p.Outcome),
 		CreatedAt:  n.CreatedAt,
 	}
@@ -179,7 +188,8 @@ func OSINTMarkdown(in OSINTInput) string {
 		if f.Summary == "" && f.Detail == "" {
 			continue
 		}
-		if f.Source == "tool_output" {
+		if f.Source == "tool_output" && f.Confidence == "observed" &&
+			f.Provenance == "recorded_activity" && in.PublicAPIFactIDs[f.ID] {
 			structured = append(structured, f)
 		} else {
 			contextual = append(contextual, f)

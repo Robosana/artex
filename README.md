@@ -376,8 +376,10 @@ worker remains confined to the intent it claimed.
   code-owned prompts and tool allowlists keep security-assessment tools and context out of the run.
 - **Configured discovery, structured verification.** Workers use `people_osint_check`: its discovery
   mode calls ARTEX's configured web search, while account checks use documented, unauthenticated
-  public APIs. Raw search hits are leads, not verified accounts. The server rejects tool inputs whose
-  identifiers are not present in the task's operator-supplied subject/objective.
+  public APIs. The direct `web_search` tool is disabled for OSINT agents. Raw search hits are leads,
+  not verified accounts. The server rejects tool inputs whose identifiers are not present in the
+  task's operator-supplied subject/objective, and only `people_osint_check` evidence can prove goals
+  or appear as a structured public-API observation.
 - **Defensive boundaries.** No logins, bypass, breach corpora, contacting people, or active scanning.
   Account matches are not proof of identity; the report separates structured public-API observations
   from contextual leads and records uncertainty.

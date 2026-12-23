@@ -211,7 +211,8 @@ func decomposeGoalsWithFocus(ctx context.Context, prov llm.Provider, dataDir, go
 	// each goal under the task root. This is the catalog's real set_goals tool, so a
 	// web-edited description/schema on it applies here too.
 	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
-	// Description rides in the user message (same channel as the goal), NOT via the
+	tsx.SetFocus(focus)
+	// Description rides in the user message (same channel as the goal), NOT via
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
 	osint := isPeopleOSINTFocus(focus)
@@ -220,6 +221,9 @@ func decomposeGoalsWithFocus(ctx context.Context, prov llm.Provider, dataDir, go
 	// already contains the "extract operation constraints before decomposing goals" step
 	// (wording editable on the agent edit page); here we only need to wire the tool.
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
+	if osint {
+		tools = []actool.CoreTool{tsx.osintSetGoalsTool(), tsx.osintSetConstraintsTool()}
+	}
 	if !osint {
 		// Wire add_task_scope only when we have a real asset store + task to write to.
 		// The scope-extraction tail is appended in lockstep so the prompt never asks for

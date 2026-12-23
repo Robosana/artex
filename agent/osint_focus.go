@@ -3,11 +3,17 @@ package agent
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/harness"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// osintCheckToolName must match the server's people_osint_check tool. OSINT
+// goal proof and report classification require this tool's structured output
+// rather than accepting arbitrary tool_output (web search, file reads, etc.).
+const osintCheckToolName = "people_osint_check"
 
 // People-OSINT task focus support. The prompts in this file are code-owned:
 // they are deliberately not rendered through renderSystem, so a DB prompt
@@ -139,6 +145,151 @@ func (t *ToolSet) osintNodeAllowed(n *db.Node) bool {
 // SearchExtraTools/ExecuteExtraTool and leave DB-injected MCP tools callable.
 func osintDeferredInfo(_ DeferredInfo) DeferredInfo { return DeferredInfo{} }
 
+// The OSINT write tools below intentionally publish only research fields. The
+// security schemas expose assets, leases, hypotheses, vulnerability classes and
+// target-response provenance; showing those to an OSINT model invites it to use
+// fields the runtime must then reject.
+const osintAddIntentDescription = "Generate public-source research directions into the task graph. An intent is one focused research question or verification step, not a security test.\n" +
+	"★Batch preferred: put multiple independent directions in the intents array; each item supports only summary, parent_ids (existing research facts), and priority. Returns ids in item order."
+
+func osintAddIntentSchema() map[string]any {
+	parentIDs := func() map[string]any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "existing research fact ids this direction builds on (optional)"}
+	}
+	item := obj(map[string]any{
+		"summary":    str("one sentence describing the research direction and the exact operator-supplied identifier it covers"),
+		"parent_ids": parentIDs(),
+		"priority":   intp("priority 0-10, default 5"),
+	})
+	item["additionalProperties"] = false
+	schema := obj(map[string]any{
+		"intents":    map[string]any{"type": "array", "description": "[Prefer this] research directions to add, processed in order", "items": item},
+		"summary":    str("[single] one sentence describing the research direction"),
+		"parent_ids": parentIDs(),
+		"priority":   intp("priority 0-10, default 5"),
+	})
+	schema["additionalProperties"] = false
+	return schema
+}
+
+const osintRecordFactDescription = "Record a public-source research fact, linked to the intent that produced it. Consolidate related observations into one fact: summary = one sentence, detail = supporting source URLs, timestamps, corroboration, conflicts, and uncertainty.\n" +
+	"evidence = one or two short lines copied verbatim from the tool output. confidence = observed | inferred. source = tool_output (direct people_osint_check output) | third_party_intel (web/context claims) | operator_input | inference. " +
+	"Only source=tool_output facts backed by people_osint_check can prove research goals. Never record security findings, assets, capability grants, or target_response provenance."
+
+const osintRecordFactContractNote = "\n★Call shape: exactly {\"facts\":[{...}]} with one item per distinct conclusion (usually one item). Each item supports summary, detail, evidence, confidence, source, outcome, checkpoint, revisit_condition and intent_id. Nothing else at the top level."
+
+func osintRecordFactSchema() map[string]any {
+	item := factItemSchema()
+	props := item["properties"].(map[string]any)
+	for _, name := range []string{"test_dimension", "observation_scope", "grants", "asset_ids", "tested_asset_ids"} {
+		delete(props, name)
+	}
+	props["source"] = map[string]any{
+		"type":        "string",
+		"enum":        []string{factSourceToolOutput, factSourceThirdPartyIntel, factSourceOperatorInput, factSourceInference},
+		"description": "where the content came from: tool_output (people_osint_check) | third_party_intel | operator_input | inference",
+	}
+	schema := obj(map[string]any{
+		"facts": map[string]any{"type": "array", "minItems": 1, "items": item, "description": "The research facts to record, usually exactly one. This is the only top-level property."},
+	}, "facts")
+	schema["additionalProperties"] = false
+	return schema
+}
+
+const osintSetGoalsDescription = "Add public-source research goals to this task. A goal is a final evidence-backed research deliverable, not a collection step or attack step.\n" +
+	"★Batch preferred: put multiple goals in the goals array; each item contains only text. Returns ids in item order."
+
+func osintSetGoalsSchema() map[string]any {
+	item := obj(map[string]any{"text": str("one independently verifiable research deliverable")})
+	item["additionalProperties"] = false
+	schema := obj(map[string]any{
+		"goals": map[string]any{"type": "array", "description": "[Prefer this] research goals to add, processed in order", "items": item},
+		"text":  str("[single] one independently verifiable research deliverable"),
+	})
+	schema["additionalProperties"] = false
+	return schema
+}
+
+const osintProveGoalDescription = "Mark a research goal met only when a confirmed fact from people_osint_check directly satisfies it. " +
+	"The evidence must be source=tool_output, confidence=observed, and tied to a recorded people_osint_check result. " +
+	"Security findings, capability nodes, operator statements, and contextual web leads cannot prove a People OSINT goal."
+
+const osintAddHintDescription = "Attach a public-source research hint for the planner. Hints can refine source choices, corroboration steps, or uncertainty handling, but cannot add identifiers or expand scope.\n" +
+	"★Batch preferred: put multiple hints in the hints array; each item contains only text. Returns ids in item order."
+
+func osintAddHintSchema() map[string]any {
+	item := obj(map[string]any{"text": str("research hint")})
+	item["additionalProperties"] = false
+	schema := obj(map[string]any{
+		"hints": map[string]any{"type": "array", "description": "[Prefer this] research hints to add, processed in order", "items": item},
+		"text":  str("[single] research hint"),
+	})
+	schema["additionalProperties"] = false
+	return schema
+}
+
+const osintSetConstraintsDescription = "Add public-source research constraints to this task: type=allow (sources/methods permitted) or deny (sources/methods forbidden).\n" +
+	"A constraint is a research boundary, not a goal or collection step. Register only constraints explicitly stated in the task goal/description; when unsure, use deny.\n" +
+	"★Batch preferred: put multiple constraints in the constraints array; each item contains text and type."
+
+func osintSetConstraintsSchema() map[string]any {
+	item := obj(map[string]any{
+		"text": str("one public-source research constraint"),
+		"type": str("allow or deny; defaults to deny when omitted"),
+	})
+	item["additionalProperties"] = false
+	schema := obj(map[string]any{
+		"constraints": map[string]any{"type": "array", "description": "[Prefer this] research constraints to add, processed in order", "items": item},
+		"text":        str("[single] the content of one research constraint"),
+		"type":        str("[single] allow or deny; defaults to deny when omitted"),
+	})
+	schema["additionalProperties"] = false
+	return schema
+}
+
+// osintToolContract reuses a tool's handler and behavioral flags while replacing
+// the model-facing contract. The security handlers already enforce the same
+// restrictions at runtime; the narrower schema keeps the model from being
+// offered security-only fields in the first place.
+type osintToolContract struct {
+	actool.CoreTool
+	description string
+	schema      map[string]any
+}
+
+func (t osintToolContract) Description() string         { return t.description }
+func (t osintToolContract) Prompt() string              { return "" }
+func (t osintToolContract) InputSchema() map[string]any { return t.schema }
+
+func osintContract(tool actool.CoreTool, description string, schema map[string]any) actool.CoreTool {
+	return osintToolContract{CoreTool: tool, description: description, schema: schema}
+}
+
+func (t *ToolSet) osintAddIntentTool() actool.CoreTool {
+	return osintContract(t.addIntent(), osintAddIntentDescription, osintAddIntentSchema())
+}
+
+func (t *ToolSet) osintRecordFactTool() actool.CoreTool {
+	return osintContract(t.recordFact(), osintRecordFactDescription+osintRecordFactContractNote, osintRecordFactSchema())
+}
+
+func (t *ToolSet) osintSetGoalsTool() actool.CoreTool {
+	return osintContract(t.setGoals(), osintSetGoalsDescription, osintSetGoalsSchema())
+}
+
+func (t *ToolSet) osintProveGoalTool() actool.CoreTool {
+	tool := t.proveGoal()
+	return osintContract(tool, osintProveGoalDescription, tool.InputSchema())
+}
+
+func (t *ToolSet) osintAddHintTool() actool.CoreTool {
+	return osintContract(t.addHint(), osintAddHintDescription, osintAddHintSchema())
+}
+
+func (t *ToolSet) osintSetConstraintsTool() actool.CoreTool {
+	return osintContract(t.setConstraints(), osintSetConstraintsDescription, osintSetConstraintsSchema())
+}
+
 // OSINTPlannerTools is the planner's people-OSINT tool set: graph reads,
 // research intent generation, goal proof, and work control. It has no network,
 // asset, scope, finding, lease, credential, or scanner tools.
@@ -146,8 +297,8 @@ func (t *ToolSet) OSINTPlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.osintGraphOverview(), t.listFacts(), t.nodeDetail(), t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(),
-		t.listGoals(), t.addIntent(), t.reportPlanningWait(),
-		t.listPlanningContinuations(), t.proveGoal(),
+		t.listGoals(), t.osintAddIntentTool(), t.reportPlanningWait(),
+		t.listPlanningContinuations(), t.osintProveGoalTool(),
 		t.killWorkTool(), t.steerWorkTool(),
 	}
 }
@@ -159,7 +310,7 @@ func (t *ToolSet) OSINTPlannerTools() []actool.CoreTool {
 func (t *ToolSet) OSINTWorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.getIntentContext(), t.osintGraphOverview(), t.listFacts(), t.nodeDetail(),
-		t.recordFact(), t.searchAllWorkerTraces(), t.getWorkerTrace(),
+		t.osintRecordFactTool(), t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		t.osintTaskBriefTool(),
 	}
 }
@@ -171,7 +322,7 @@ func (t *ToolSet) OSINTMainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.osintGraphOverview(), t.listFacts(), t.nodeDetail(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(),
-		t.addHint(), t.addIntent(), t.setGoals(), t.setConstraints(),
+		t.osintAddHintTool(), t.osintAddIntentTool(), t.osintSetGoalsTool(), t.osintSetConstraintsTool(),
 	}
 }
 
@@ -365,6 +516,7 @@ func osintRenderGraphOverview(data map[string]any, env dataEnvelope, compact boo
 	if sections == "" {
 		return ""
 	}
+	sections = strings.Replace(sections, "[Counters, intents and coverage]", "[Research counters and intents]", 1)
 	if compact {
 		return "\n\n[This round's situation (compact control-state view pre-fetched, split by origin; historical lists are omitted — call graph_overview, list_facts, list_planning_continuations, or node_detail for full detail)]:" + sections
 	}
@@ -394,11 +546,32 @@ func osintPlannerSystem(goal, dataDir, workDir string, compact bool) string {
 	return body + osintPlannerCompactNote(compact) + osintArtifactSpec(workDir)
 }
 
+func osintPlannerTimeBudgetBlockNow(tc TaskClock) string {
+	return osintPlannerTimeBudgetBlock(tc, time.Now())
+}
+
+func osintPlannerTimeBudgetBlock(tc TaskClock, now time.Time) string {
+	if tc.DeadlineUnix <= 0 {
+		return ""
+	}
+	rem := int64(time.Unix(tc.DeadlineUnix, 0).Sub(now) / time.Second)
+	if rem < 0 {
+		rem = 0
+	}
+	if tc.BudgetSeconds > 0 && rem*4 < int64(tc.BudgetSeconds) {
+		return fmt.Sprintf("\n\n[Research time budget]: remaining_seconds=%d (budget_seconds=%d; below 25%% of budget — focus mode: finish corroborating the strongest public-source leads only, NOT broad discovery).", rem, tc.BudgetSeconds)
+	}
+	if tc.BudgetSeconds > 0 {
+		return fmt.Sprintf("\n\n[Research time budget]: remaining_seconds=%d (budget_seconds=%d).", rem, tc.BudgetSeconds)
+	}
+	return fmt.Sprintf("\n\n[Research time budget]: remaining_seconds=%d.", rem)
+}
+
 // osintPlannerRoundInputWithClock is the OSINT counterpart of the security
 // round input. It keeps the goal/contract language focused on public-source
 // research instead of vulnerabilities, targets, and attack scope.
 func osintPlannerRoundInputWithClock(lead, situational, todos, goal, constraints string, tc TaskClock) string {
-	situational += plannerTimeBudgetBlockNow(tc)
+	situational += osintPlannerTimeBudgetBlockNow(tc)
 	return lead + situational +
 		"\n\nJudge the research goals from the situation above. Mark a goal with prove_goal only when an observed source=tool_output fact directly satisfies its deliverable. " +
 		"**Round acceptance: dispatch useful non-duplicate research or register a validated prerequisite wait when a goal remains unmet and the queue is empty.** " +
@@ -442,13 +615,45 @@ func osintPlannerOverview(data map[string]any) map[string]any {
 			"findings_total", "finding_list", "coverage", "related_tasks",
 			"gate_constants", "mutation_leases",
 			"capabilities_held", "capabilities_required", "capabilities_closed",
-			"open_hypotheses", "closed_hypotheses",
-			"stagnation_warning", "unlocked_chains":
+			"open_hypotheses", "closed_hypotheses", "hypothesis_reassessment",
+			"stagnation_warning", "unlocked_chains",
+			"prior_falsified_claims", "prior_observed_deltas", "endpoint_state_digests":
 			continue
 		}
 		out[key] = value
 	}
 	return out
+}
+
+// renderOSINTWorkerGraphOverview is the worker-facing research overview. It
+// deliberately omits the security renderer's exploit-chain and cross-asset
+// guidance; a worker sees only research context and must not expand scope.
+func renderOSINTWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
+	data = osintPlannerOverview(data)
+	for _, key := range []string{
+		"planning_continuations", "planning_continuations_error",
+		"stagnation_warning", "unlocked_chains", "hypothesis_reassessment",
+		"prior_falsified_claims", "prior_observed_deltas", "endpoint_state_digests",
+	} {
+		delete(data, key)
+	}
+	if digests, ok := data["cold_digests"].([]map[string]any); ok {
+		for _, digest := range digests {
+			if body, ok := digest["body"].(string); ok && len([]rune(body)) > 300 {
+				digest["body"] = string([]rune(body)[:300]) + "…"
+				digest["body_truncated"] = true
+			}
+		}
+		data["cold_digest_instruction"] = "Historical digest previews are bounded. Use expand_digest(id) and node_detail(member_id) only when relevant to your assigned research intent."
+	}
+	sections := renderOverviewSections(data, env)
+	if sections == "" {
+		return ""
+	}
+	sections = strings.Replace(sections, "[Counters, intents and coverage]", "[Research counters and intents]", 1)
+	return env.intro() + "\n\n[Public-source research overview (read-only)]:\n" +
+		"Use this only to avoid duplicate research and place your assigned intent. Do not expand identifiers or scope. Record corroborated leads as facts; matches are not identity proof.\n" +
+		sections
 }
 
 // osintPlannerSituational is the OSINT counterpart of

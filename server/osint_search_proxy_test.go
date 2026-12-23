@@ -142,6 +142,20 @@ func TestOSINTSearchProxyRefusesPrivateTargetWithoutOptIn(t *testing.T) {
 	}
 }
 
+func TestOSINTSearchDialLocalOptInStillBlocksMetadata(t *testing.T) {
+	t.Setenv(notify.AllowLocalTargetsEnv, "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := osintSearchDialContext(ctx, "tcp", "169.254.169.254:80")
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("metadata address was reachable with the local-target opt-in")
+	}
+	if !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("metadata dial error = %q, want metadata refusal", err)
+	}
+}
+
 func TestOSINTSearchProxyBlocksCrossOriginRedirect(t *testing.T) {
 	t.Setenv(notify.AllowLocalTargetsEnv, "1")
 	var targetHits atomic.Int32

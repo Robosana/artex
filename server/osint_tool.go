@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Autumn-27/artex/osint"
@@ -75,6 +76,34 @@ func (s *Server) peopleOSINTCheckTool(operatorTexts ...string) actool.CoreTool {
 		})
 }
 
+var osintEmailTokenRE = regexp.MustCompile("(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\\.[a-z0-9-]+)+")
+
+// osintMaskOperatorEmails removes email tokens before non-email identifier
+// matching, so the local/domain parts of an email are not treated as separately
+// supplied usernames or names. It returns the exact email tokens for email
+// validation.
+func osintMaskOperatorEmails(text string) (string, map[string]bool) {
+	emails := make(map[string]bool)
+	masked := osintEmailTokenRE.ReplaceAllStringFunc(text, func(token string) string {
+		emails[strings.ToLower(token)] = true
+		return strings.Repeat(" ", len(token))
+	})
+	return masked, emails
+}
+
+// osintContainsBounded reports whether value occurs as a complete token/phrase.
+// extra lists additional characters that count as part of a token (used for
+// username punctuation). This prevents substring matches such as "ice" in
+// "alice@example.com" or "example.com" inside an email.
+func osintContainsBounded(haystack, value, extra string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return true
+	}
+	re := regexp.MustCompile(`(?i)(^|[^` + extra + `])` + regexp.QuoteMeta(value) + `($|[^` + extra + `])`)
+	return re.MatchString(haystack)
+}
+
 // validateOSINTSubjectProvenance is the server-side backstop for the prompt's
 // "operator-supplied identifiers only" rule. The model may copy identifiers
 // from the task subject/objective, but it cannot expand the research to a new
@@ -89,30 +118,34 @@ func validateOSINTSubjectProvenance(subject osint.Subject, operatorTexts []strin
 	if len(supplied) == 0 {
 		return fmt.Errorf("operator subject text is unavailable; refusing to check unverified identifiers")
 	}
-	haystack := strings.ToLower(strings.Join(supplied, "\n"))
-	check := func(kind, value string) error {
-		value = strings.TrimSpace(value)
+	masked, emails := osintMaskOperatorEmails(strings.Join(supplied, "\n"))
+	masked = strings.Join(strings.Fields(masked), " ")
+	fail := func(kind, value string) error {
+		return fmt.Errorf("%s %q was not explicitly supplied in the task subject/objective; copy identifiers exactly instead of expanding to another person", kind, value)
+	}
+	checkPhrase := func(kind, value string) error {
+		value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
 		if value == "" {
 			return nil
 		}
-		if !strings.Contains(haystack, strings.ToLower(value)) {
-			return fmt.Errorf("%s %q was not explicitly supplied in the task subject/objective; copy identifiers exactly instead of expanding to another person", kind, value)
+		if !osintContainsBounded(masked, value, `\p{L}\p{N}`) {
+			return fail(kind, value)
 		}
 		return nil
 	}
-	if err := check("name", subject.Name); err != nil {
+	if err := checkPhrase("name", subject.Name); err != nil {
 		return err
 	}
-	if err := check("email", subject.Email); err != nil {
-		return err
+	if subject.Email != "" && !emails[strings.ToLower(subject.Email)] {
+		return fail("email", subject.Email)
 	}
 	for _, username := range subject.Usernames {
-		if err := check("username", username); err != nil {
-			return err
+		if !osintContainsBounded(masked, username, `\p{L}\p{N}_.-`) {
+			return fail("username", username)
 		}
 	}
-	if err := check("location", subject.Location); err != nil {
+	if err := checkPhrase("location", subject.Location); err != nil {
 		return err
 	}
-	return check("company", subject.Company)
+	return checkPhrase("company", subject.Company)
 }

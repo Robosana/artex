@@ -26,12 +26,29 @@ func TestPeopleOSINTReportUsesResearchGraph(t *testing.T) {
 	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
 	defer func() { _ = m.pg.DeleteTask(taskID) }()
 
+	apiActivity, err := task.Store.AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: peopleOSINTCheckToolName, Summary: "public API account", Detail: "login: alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	webActivity, err := task.Store.AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "web_search", Summary: "search result", Detail: "search snippet mentioning alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := task.Store.AddNode(db.KindFact, map[string]any{
-		"summary":    "GitHub account",
-		"detail":     "Profile links to the supplied personal site",
-		"source":     "tool_output",
-		"confidence": "observed",
-		"evidence":   "login: alice",
+		"summary": "GitHub account", "detail": "Profile links to the supplied personal site",
+		"source": "tool_output", "confidence": "observed", "provenance": "recorded_activity",
+		"provenance_activity_id": apiActivity, "evidence": "login: alice",
+	}, 0, "confirmed", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary": "Search-only lead", "source": "tool_output", "confidence": "observed",
+		"provenance": "recorded_activity", "provenance_activity_id": webActivity,
+		"evidence": "search snippet mentioning alice",
 	}, 0, "confirmed", "worker", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +76,10 @@ func TestPeopleOSINTReportUsesResearchGraph(t *testing.T) {
 	for _, want := range []string{
 		"# People OSINT Report — Alice Example",
 		"Account matches are research leads, not proof of identity",
+		"Structured public-API observations: **1**",
+		"Contextual leads and corroboration: **1**",
 		"GitHub account",
+		"Search-only lead",
 		"source: tool_output · confidence: observed",
 		"Corroborate the personal site",
 	} {

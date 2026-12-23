@@ -20,9 +20,11 @@ func TestOSINTMarkdownSeparatesStructuredFactsFromContext(t *testing.T) {
 		},
 		Facts: []*db.Node{
 			{ID: 1, Kind: db.KindFact, State: db.StateOrigin, Payload: []byte(`{"summary":"operator supplied Alice"}`)},
-			{ID: 2, Kind: db.KindFact, State: "confirmed", CreatedAt: generated, Payload: []byte(`{"summary":"GitHub account","detail":"Profile links back to the supplied site","source":"tool_output","confidence":"observed","evidence":"login: alice"}`)},
+			{ID: 2, Kind: db.KindFact, State: "confirmed", CreatedAt: generated, Payload: []byte(`{"summary":"GitHub account","detail":"Profile links back to the supplied site","source":"tool_output","confidence":"observed","provenance":"recorded_activity","evidence":"login: alice"}`)},
 			{ID: 3, Kind: db.KindFact, State: "confirmed", CreatedAt: generated, Payload: []byte(`{"summary":"Possible personal site","source":"third_party_intel","confidence":"inferred"}`)},
+			{ID: 4, Kind: db.KindFact, State: "confirmed", CreatedAt: generated, Payload: []byte(`{"summary":"Generic web search result","source":"tool_output","confidence":"observed","provenance":"recorded_activity"}`)},
 		},
+		PublicAPIFactIDs: map[int64]bool{2: true},
 	})
 	for _, want := range []string{
 		"# People OSINT Report — Alice Example",
@@ -30,7 +32,8 @@ func TestOSINTMarkdownSeparatesStructuredFactsFromContext(t *testing.T) {
 		"- [x] Find public accounts (met)",
 		"- [ ] Corroborate the personal site (open)",
 		"Structured public-API observations: **1**",
-		"Contextual leads and corroboration: **1**",
+		"Contextual leads and corroboration: **2**",
+		"Generic web search result",
 		"GitHub account",
 		"source: tool_output · confidence: observed",
 		"login: alice",

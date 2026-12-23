@@ -178,6 +178,19 @@ func TestSerializeOSINTWebSearchHonorsCancellation(t *testing.T) {
 	}
 }
 
+func TestPeopleOSINTTaskAgentsDoNotGetDirectWebSearch(t *testing.T) {
+	s := &Server{}
+	if got := s.taskWebSearchFor(&Task{TaskFocus: "people_osint"}, "worker"); got.Enabled {
+		t.Fatal("People OSINT worker received the direct web_search tool")
+	}
+	if got := s.taskWebSearchFor(&Task{TaskFocus: "people_osint"}, "planner"); got.Enabled {
+		t.Fatal("People OSINT planner received the direct web_search tool")
+	}
+	if got := s.taskWebSearchFor(&Task{TaskFocus: "people_osint"}, "mainagent"); got.Enabled {
+		t.Fatal("People OSINT main agent received the direct web_search tool")
+	}
+}
+
 func TestPeopleOSINTCheckDeclaresNoTarget(t *testing.T) {
 	input := []byte(`{"email":"alice@example.com","usernames":["alice"],"company":"Example"}`)
 	if got := intercept.ExtractTargets(peopleOSINTCheckToolName, input); len(got) != 0 {
@@ -237,11 +250,23 @@ func TestOSINTSubjectProvenance(t *testing.T) {
 		{Usernames: []string{"bob"}},
 		{Location: "Paris"},
 		{Company: "Other Corp"},
+		// Substring attacks: these fragments occur inside operator-supplied
+		// tokens but are not identifiers the operator supplied.
+		{Name: "ice"},
+		{Email: "ice@example.com"},
+		{Usernames: []string{"ice"}},
+		{Usernames: []string{"example.com"}},
+		{Location: "Ber"},
+		{Company: "xample"},
 	}
 	for _, subject := range invalid {
 		if err := validateOSINTSubjectProvenance(subject, operator); err == nil {
 			t.Errorf("non-operator identifier was accepted: %+v", subject)
 		}
+	}
+	// An email's local part is not a separately supplied username.
+	if err := validateOSINTSubjectProvenance(osint.Subject{Usernames: []string{"alice"}}, []string{"alice@example.com"}); err == nil {
+		t.Fatal("email local part was accepted as an explicitly supplied username")
 	}
 }
 

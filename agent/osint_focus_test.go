@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -165,6 +166,7 @@ func workerSystemForFocusForTest(focus string) string {
 
 func TestOSINTToolSetsExcludeSecurityTools(t *testing.T) {
 	ts := NewToolSet(nil, "osint-test")
+	ts.SetFocus(db.TaskFocusPeopleOSINT)
 
 	planner := osintToolNameSet(ts.OSINTPlannerTools())
 	requireOSINTTools(t, planner,
@@ -197,6 +199,35 @@ func TestOSINTToolSetsExcludeSecurityTools(t *testing.T) {
 		"network_access", "insert_assets", "report_finding", "list_findings",
 		"add_task_scope", "add_company_scope", "list_assets", "list_untested_assets",
 		"steer_work", "record_fact", "Bash", "MultiEdit", "Glob", "Grep")
+}
+
+func TestOSINTWriteToolContractsExcludeSecurityFields(t *testing.T) {
+	ts := NewToolSet(nil, "osint-test")
+	ts.SetFocus(db.TaskFocusPeopleOSINT)
+	tools := []actool.CoreTool{
+		ts.osintAddIntentTool(),
+		ts.osintRecordFactTool(),
+		ts.osintSetGoalsTool(),
+		ts.osintProveGoalTool(),
+		ts.osintAddHintTool(),
+		ts.osintSetConstraintsTool(),
+	}
+	forbidden := []string{
+		"asset_ids", "tested_asset_ids", "vulnclass", "target_response",
+		"wait_for_lease", "gains", "consumes", "observation_scope",
+		"test_dimension", "traffic_refs", "hypothesis_id",
+	}
+	for _, tool := range tools {
+		raw, err := json.Marshal(tool.InputSchema())
+		if err != nil {
+			t.Fatalf("%s schema: %v", tool.Name(), err)
+		}
+		for _, field := range forbidden {
+			if strings.Contains(string(raw), `"`+field+`"`) {
+				t.Errorf("%s schema exposes security-only field %q: %s", tool.Name(), field, raw)
+			}
+		}
+	}
 }
 
 func TestOSINTFocusSecurityToolsetsUnchanged(t *testing.T) {
@@ -397,6 +428,91 @@ func TestOSINTGoalsRequirePublicAPIToolEvidence(t *testing.T) {
 	}
 	if got := ts.validateGoalEvidenceNode(context.Background(), 2, contextualFact); got == "" {
 		t.Fatal("contextual web evidence proved an OSINT goal")
+	}
+}
+
+func TestOSINTGoalEvidenceRequiresPeopleOSINTCheckTool(t *testing.T) {
+	store := guardTaskStore(t)
+	const evidence = "public profile at example.com"
+	webActivity, err := store.AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "web_search", Summary: "search result", Detail: evidence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	webFact := addGuardNode(t, store, db.KindFact, map[string]any{
+		"summary": "generic search result", "source": "tool_output", "confidence": "observed",
+		"provenance": "recorded_activity", "provenance_activity_id": webActivity, "evidence": evidence,
+	}, "confirmed")
+	ts := NewToolSet(store, "worker")
+	ts.SetFocus(db.TaskFocusPeopleOSINT)
+	n, _ := store.GetNode(webFact)
+	if got := ts.validateGoalEvidenceNode(context.Background(), 1, n); !strings.Contains(got, "people_osint_check") {
+		t.Fatalf("web_search output proved an OSINT goal: %q", got)
+	}
+
+	apiActivity, err := store.AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: osintCheckToolName, Summary: "public API result", Detail: evidence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiFact := addGuardNode(t, store, db.KindFact, map[string]any{
+		"summary": "public API account", "source": "tool_output", "confidence": "observed",
+		"provenance": "recorded_activity", "provenance_activity_id": apiActivity, "evidence": evidence,
+	}, "confirmed")
+	n, _ = store.GetNode(apiFact)
+	if got := ts.validateGoalEvidenceNode(context.Background(), 1, n); got != "" {
+		t.Fatalf("people_osint_check evidence was rejected: %q", got)
+	}
+}
+
+func TestOSINTWorkerOverviewOmitsSecurityGuidance(t *testing.T) {
+	data := map[string]any{
+		"task":                    map[string]any{"description": "Alice Example"},
+		"task_credentials":        []map[string]any{{"username": "admin"}},
+		"hypothesis_reassessment": map[string]any{"hint": "security"},
+		"stagnation_warning":      map[string]any{"hint": "security"},
+		"unlocked_chains":         []string{"security"},
+		"coverage":                map[string]any{"denominator": 1},
+		"findings_total":          1,
+		"open_intents":            []map[string]any{{"id": 1, "summary": "research"}},
+	}
+	out := renderOSINTWorkerGraphOverview(data, newDataEnvelope())
+	for _, forbidden := range []string{"exploit chain", "cross-asset", "task_credentials", "hypothesis_reassessment", "stagnation_warning", "unlocked_chains", "coverage"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("OSINT worker overview leaked %q:\n%s", forbidden, out)
+		}
+	}
+	if !strings.Contains(out, "Public-source research overview") {
+		t.Fatalf("OSINT worker overview missing research framing:\n%s", out)
+	}
+}
+
+func TestOSINTPlannerOverviewDropsSecurityDerivedFields(t *testing.T) {
+	out := osintPlannerOverview(map[string]any{
+		"goals":                   []string{"research"},
+		"hypothesis_reassessment": map[string]any{"security": true},
+		"prior_falsified_claims":  []string{"security"},
+		"prior_observed_deltas":   []string{"security"},
+		"endpoint_state_digests":  []string{"security"},
+	})
+	for _, key := range []string{"hypothesis_reassessment", "prior_falsified_claims", "prior_observed_deltas", "endpoint_state_digests"} {
+		if _, ok := out[key]; ok {
+			t.Fatalf("OSINT planner overview retained %q", key)
+		}
+	}
+	if _, ok := out["goals"]; !ok {
+		t.Fatal("OSINT planner overview dropped research goals")
+	}
+}
+
+func TestOSINTTimeBudgetUsesResearchWording(t *testing.T) {
+	now := time.Now()
+	tc := TaskClock{DeadlineUnix: now.Add(10 * time.Second).Unix(), BudgetSeconds: 100}
+	out := osintPlannerTimeBudgetBlock(tc, now)
+	if !strings.Contains(out, "corroborating") || strings.Contains(out, "exploitation") {
+		t.Fatalf("OSINT time budget used security wording: %q", out)
 	}
 }
 

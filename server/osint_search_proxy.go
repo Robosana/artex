@@ -264,11 +264,12 @@ func (p *osintSearchProxy) handle(client net.Conn) {
 // proxy's CONNECT authority is checked separately, but a poisoned resolver
 // could still point a provider name at an internal service. The model URL
 // guard's dial control rejects loopback, RFC1918, link-local, shared and
-// reserved addresses; ARTEX_NOTIFY_ALLOW_LOCAL is the explicit test/local
-// opt-in used by the rest of the notification stack.
+// reserved addresses. The notification stack's local-target escape hatch is
+// honored for tests, but it still goes through the notification guard so
+// metadata, management-network and NAT64 destinations remain blocked.
 func osintSearchDialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if notify.AllowLocalTargets() {
-		return (&net.Dialer{}).DialContext(ctx, network, address)
+		return notify.GuardedDialContext(ctx, network, address)
 	}
 	dialer := &net.Dialer{Control: newModelURLGuard(&Server{}).blockDial}
 	return dialer.DialContext(ctx, network, address)

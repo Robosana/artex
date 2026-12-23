@@ -826,7 +826,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	workerEnv := newDataEnvelope()
 	var overview string
 	if osint {
-		overview = renderWorkerGraphOverview(osintPlannerOverview(tsx.graphOverviewDataFor(ctx, false)), workerEnv)
+		overview = renderOSINTWorkerGraphOverview(tsx.graphOverviewDataFor(ctx, false), workerEnv)
 	} else if workerFullOverviewEnabled() {
 		overview = renderWorkerGraphOverview(tsx.graphOverviewDataFor(ctx, false), workerEnv)
 	} else {
