@@ -265,6 +265,9 @@ function TaskDetailInner() {
   const interceptPendingCount = pendingSummary.total;
   const archiving = state.requests.archive.pending;
   const resumingPlanning = state.requests.resumePlanning.pending;
+  // Resolve focus once the task is loaded so the security-only intercept polling
+  // never starts for a People OSINT task (and does not run before focus is known).
+  const taskFocus = task ? (task.task_focus ?? "security") : undefined;
 
   React.useEffect(() => {
     api
@@ -274,10 +277,13 @@ function TaskDetailInner() {
   }, []);
 
   React.useEffect(() => {
+    dispatch({ type: "pendingSummaryLoaded", summary: { total: 0, agents: [] } });
+    // People OSINT has no interception workflow; wait for the task before polling
+    // so an OSINT task never issues a security-only pending-summary request.
+    if (taskFocus === undefined || taskFocus === "people_osint") return;
     let alive = true;
     let inFlight = false;
     const controller = new AbortController();
-    dispatch({ type: "pendingSummaryLoaded", summary: { total: 0, agents: [] } });
     const load = async () => {
       // The initial load and a visibility refresh must not overlap.
       if (inFlight || !alive) return;
@@ -298,7 +304,7 @@ function TaskDetailInner() {
       controller.abort();
       stopPolling();
     };
-  }, [id]);
+  }, [id, taskFocus]);
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
@@ -543,7 +549,7 @@ function TaskDetailInner() {
           </Button>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
-        <ScopeApprovalBanner key={id} taskId={id} />
+        {!isPeopleOsint && <ScopeApprovalBanner key={id} taskId={id} />}
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
@@ -567,7 +573,7 @@ function TaskDetailInner() {
           <SessionsTab taskId={id} taskPaused={task?.status === "paused"} pendingIntercepts={pendingSummary.agents} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab taskId={id} focus={task.task_focus} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />
@@ -597,7 +603,7 @@ function TaskDetailInner() {
           <InterceptTab taskId={id} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
+          <ReportTab taskId={id} focus={task.task_focus} />
         </TabsContent>
       </div>
     </Tabs>

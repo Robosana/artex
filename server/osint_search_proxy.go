@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/Autumn-27/artex/notify"
 )
 
 // osintSearchProxy is a loopback-only CONNECT proxy used for one OSINT search
@@ -258,16 +260,29 @@ func (p *osintSearchProxy) handle(client net.Conn) {
 	}
 }
 
+// osintSearchDialContext resolves and dials only public addresses. The search
+// proxy's CONNECT authority is checked separately, but a poisoned resolver
+// could still point a provider name at an internal service. The model URL
+// guard's dial control rejects loopback, RFC1918, link-local, shared and
+// reserved addresses; ARTEX_NOTIFY_ALLOW_LOCAL is the explicit test/local
+// opt-in used by the rest of the notification stack.
+func osintSearchDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if notify.AllowLocalTargets() {
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	dialer := &net.Dialer{Control: newModelURLGuard(&Server{}).blockDial}
+	return dialer.DialContext(ctx, network, address)
+}
+
 func (p *osintSearchProxy) dial(target string) (net.Conn, io.Reader, error) {
-	dialer := &net.Dialer{}
 	if p.upstream == nil {
-		conn, err := dialer.DialContext(p.ctx, "tcp", target)
+		conn, err := osintSearchDialContext(p.ctx, "tcp", target)
 		if err != nil {
 			return nil, nil, err
 		}
 		return conn, conn, nil
 	}
-	raw, err := dialer.DialContext(p.ctx, "tcp", p.upstream.Host)
+	raw, err := osintSearchDialContext(p.ctx, "tcp", p.upstream.Host)
 	if err != nil {
 		return nil, nil, err
 	}

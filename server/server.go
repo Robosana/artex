@@ -2357,7 +2357,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	if t.TaskFocus == db.TaskFocusPeopleOSINT {
+		// Do not copy operator-supplied subject identifiers into the server log.
+		log.Printf("[task] created People OSINT task #%s", t.ID)
+	} else {
+		log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	}
 	// Seed exact-host operator scope from the operator-typed Goal before launchTask
 	// starts workers, when no company or manual scope was supplied.
 	s.seedInitialOperatorScope(t, req.Goal, len(req.CompanyIDs) > 0)
@@ -5634,6 +5639,28 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
+		return
+	}
+	if t.TaskFocus == db.TaskFocusPeopleOSINT {
+		facts, err := t.Store.ListAllByKind(db.KindFact, 1000)
+		if err != nil {
+			log.Printf("[report] task=%s OSINT facts: %v", t.ID, err)
+			writeErr(w, 500, "report unavailable: could not load research facts, retry")
+			return
+		}
+		goals, err := t.Store.ListAllByKind(db.KindGoal, 1000)
+		if err != nil {
+			log.Printf("[report] task=%s OSINT goals: %v", t.ID, err)
+			writeErr(w, 500, "report unavailable: could not load research goals, retry")
+			return
+		}
+		md := report.OSINTMarkdown(report.OSINTInput{
+			Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
+			Facts: facts, Goals: goals,
+		})
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(md))
 		return
 	}
 	findings, err := t.Store.ListAllByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)

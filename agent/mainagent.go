@@ -121,6 +121,7 @@ func mainAgentSystem(goal, dataDir, _ string) string {
 // target-only Guard) sees every tool call; may be nil.
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal func([]string), notifyHint func(string, []string)) (string, error) {
 	tsx := NewToolSet(ts, "human")
+	tsx.SetFocus(m.focus)
 	tsx.SetFindingRecorder(m.findingRecorder)
 	if c, ok := m.findingRecorder.(TaskTrafficCaptureChecker); ok {
 		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)

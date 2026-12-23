@@ -54,6 +54,39 @@ test("people OSINT focus forces research-safe controls and clears scoped inputs"
   assert.deepEqual(s.form.credentials, []);
 });
 
+test("returning to security restores the pre-OSINT security controls", () => {
+  const configured = reduce([
+    { type: "formFieldChanged", patch: { coverageEnabled: true, targetGateMode: "on", turbo: true } },
+  ]);
+  const osint = reduce([{ type: "formFieldChanged", patch: { taskFocus: "people_osint" } }], configured);
+  assert.equal(osint.form.coverageEnabled, false);
+  assert.equal(osint.form.targetGateMode, "off");
+  assert.equal(osint.form.turbo, false);
+
+  const security = reduce([{ type: "formFieldChanged", patch: { taskFocus: "security" } }], osint);
+  assert.equal(security.form.taskFocus, "security");
+  assert.equal(security.form.coverageEnabled, true);
+  assert.equal(security.form.targetGateMode, "on");
+  assert.equal(security.form.turbo, true);
+});
+
+test("returning to security without a snapshot restores the documented security defaults", () => {
+  const osint = {
+    ...initialCreateTaskSheetState,
+    form: {
+      ...initialCreateTaskSheetState.form,
+      taskFocus: "people_osint",
+      coverageEnabled: false,
+      targetGateMode: "off",
+      turbo: false,
+    },
+  };
+  const security = reduce([{ type: "formFieldChanged", patch: { taskFocus: "security" } }], osint);
+  assert.equal(security.form.coverageEnabled, true);
+  assert.equal(security.form.targetGateMode, "auto");
+  assert.equal(security.form.turbo, true);
+});
+
 test("taskCreated resets taskMode, coverageProfile, and turbo to defaults", () => {
   const s = reduce([
     { type: "openChanged", open: true },

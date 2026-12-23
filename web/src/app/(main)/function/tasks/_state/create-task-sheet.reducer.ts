@@ -88,6 +88,8 @@ export type CreateTaskSheetState = {
   options: CreateTaskOptions;
   upload: CreateTaskUpload;
   requests: Requests<CreateTaskRequest>;
+  /** Security-only controls captured when entering People OSINT, restored on return to security. */
+  preOsintSecurityControls: Pick<CreateTaskForm, "coverageEnabled" | "targetGateMode" | "turbo"> | null;
 };
 
 export type CreateTaskTemplate = Pick<CreateTaskForm, "description" | "goal" | "categoryID" | "interceptRules">;
@@ -128,12 +130,21 @@ export const initialCreateTaskForm: CreateTaskForm = {
   credentials: [],
 };
 
+// Documented security defaults restored when no pre-OSINT snapshot exists
+// (e.g. a state hydrated directly into People OSINT).
+const defaultSecurityControls: Pick<CreateTaskForm, "coverageEnabled" | "targetGateMode" | "turbo"> = {
+  coverageEnabled: initialCreateTaskForm.coverageEnabled,
+  targetGateMode: initialCreateTaskForm.targetGateMode,
+  turbo: initialCreateTaskForm.turbo,
+};
+
 export const initialCreateTaskSheetState: CreateTaskSheetState = {
   open: false,
   form: initialCreateTaskForm,
   options: { profiles: [], companies: [] },
   upload: { count: 0 },
   requests: createRequests(["upload", "create"]),
+  preOsintSecurityControls: null,
 };
 
 function withForm(state: CreateTaskSheetState, patch: Partial<CreateTaskForm>): CreateTaskSheetState {
@@ -153,25 +164,42 @@ export function createTaskSheetReducer(
     case "formFieldChanged": {
       const next = { ...state.form, ...action.patch };
       const enteringPeopleOsint = next.taskFocus === "people_osint" && state.form.taskFocus !== "people_osint";
+      const leavingPeopleOsint = next.taskFocus !== "people_osint" && state.form.taskFocus === "people_osint";
+      let preOsintSecurityControls = state.preOsintSecurityControls;
       if (next.taskFocus === "people_osint") {
         // People OSINT is a goal-only research workflow: force the security-only
         // execution controls off, and drop scoped inputs when the focus changes.
+        // Snapshot the security controls once so they can be restored on return.
+        if (enteringPeopleOsint) {
+          preOsintSecurityControls = {
+            coverageEnabled: state.form.coverageEnabled,
+            targetGateMode: state.form.targetGateMode,
+            turbo: state.form.turbo,
+          };
+          next.companyIDs = [];
+          next.interceptRules = [];
+          next.credentials = [];
+        }
         next.taskMode = "goal";
         next.coverageEnabled = false;
         next.targetGateMode = "off";
         next.turbo = false;
         next.seedFirstIntent = false;
-        if (enteringPeopleOsint) {
-          next.companyIDs = [];
-          next.interceptRules = [];
-          next.credentials = [];
+      } else {
+        if (leavingPeopleOsint) {
+          const restored = preOsintSecurityControls ?? defaultSecurityControls;
+          next.coverageEnabled = restored.coverageEnabled;
+          next.targetGateMode = restored.targetGateMode;
+          next.turbo = restored.turbo;
+          preOsintSecurityControls = null;
         }
-      } else if (action.patch.taskMode === "coverage") {
-        next.coverageEnabled = true;
-      } else if (action.patch.coverageEnabled === false) {
-        next.taskMode = "goal";
+        if (action.patch.taskMode === "coverage") {
+          next.coverageEnabled = true;
+        } else if (action.patch.coverageEnabled === false) {
+          next.taskMode = "goal";
+        }
       }
-      return { ...state, form: next };
+      return { ...state, form: next, preOsintSecurityControls };
     }
     case "templateApplied":
       // A template replaces the description, so the uploaded-files note no longer applies.
@@ -198,6 +226,12 @@ export function createTaskSheetReducer(
         upload: { ...state.upload, count: state.upload.count + action.manifestLines.length },
       };
     case "taskCreated":
-      return { ...state, open: false, form: initialCreateTaskForm, upload: { ...state.upload, count: 0 } };
+      return {
+        ...state,
+        open: false,
+        form: initialCreateTaskForm,
+        upload: { ...state.upload, count: 0 },
+        preOsintSecurityControls: null,
+      };
   }
 }

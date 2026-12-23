@@ -16,7 +16,7 @@ import { clearSession } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { shouldUseChunkedUpload, type UploadOptions, uploadFilesChunked } from "@/lib/chunked-upload";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
+import { getMockTaskFocus, mockHandle } from "@/lib/mock/handler";
 import { SSEStream } from "@/lib/sse";
 import type {
   ActiveFindingRetest,
@@ -210,7 +210,57 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
 // openSSE sends Authorization on both same-origin and direct development streams;
 // a reusable session token never becomes part of the URL.
 // mockReport returns a canned Markdown report for the demo.
-function mockReport(_task?: string): string {
+function mockReport(task?: string): string {
+  if (getMockTaskFocus(task) === "people_osint") {
+    return `# People OSINT Report — Example Research
+
+> **Defensive research only.** Sources must be public and unauthenticated. Account matches are research leads, not proof of identity; corroborate them independently before drawing conclusions.
+
+- **Research objective**: Identify public accounts associated with the operator-supplied example identifiers.
+- **Generated at**: demo
+
+## Research goals
+
+- [x] Validate the supplied identifiers against documented public APIs (met)
+- [x] Corroborate candidate profiles with independent public sources (met)
+
+## Research leads
+
+- Structured public-API observations: **2**
+- Contextual leads and corroboration: **1**
+
+### Structured public-API observations
+
+#### 1. Public profile candidate
+
+A documented public API returned a profile matching the supplied username.
+
+- **source: tool_output · confidence: observed · outcome: likely**
+
+**Verbatim evidence**
+
+\`\`\`json
+{"platform":"Example","username":"example","profile_url":"https://example.com/profiles/example"}
+\`\`\`
+
+---
+
+#### 2. Consistent public metadata
+
+The candidate profile's public display name is consistent with the supplied name. This is a lead, not identity proof.
+
+- **source: tool_output · confidence: observed · outcome: possible**
+
+### Contextual leads and corroboration
+
+#### 1. Independent public mention
+
+A public project page links to the candidate profile and repeats the same username.
+
+- **source: third_party_intel · confidence: inferred · outcome: possible**
+
+> (demo) This report is generated from mock data for UI demonstration only.`;
+  }
   return `# ARTEX Penetration Test Report — Acme Corp
 
 ## Overview
@@ -466,14 +516,14 @@ export const api = {
       goal: input.goal,
       llm_profile_ids: input.llmProfileIds ?? [],
       llm_rotate: input.llmRotate ?? false,
-      source_task_ids: input.sourceTaskIds ?? [],
-      company_ids: input.companyIds ?? [],
+      source_task_ids: peopleOsint ? [] : (input.sourceTaskIds ?? []),
+      company_ids: peopleOsint ? [] : (input.companyIds ?? []),
       timeout_seconds: input.timeoutSeconds ?? 0,
-      seed_first_intent: input.seedFirstIntent ?? false,
+      seed_first_intent: peopleOsint ? false : (input.seedFirstIntent ?? false),
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
       coverage_enabled: peopleOsint ? false : (input.coverageEnabled ?? true), // People OSINT never uses asset coverage
       task_focus: input.taskFocus ?? "security",
-      task_mode: peopleOsint ? undefined : input.taskMode, // undefined is dropped by JSON.stringify: backend defaults to "goal"
+      task_mode: peopleOsint ? "goal" : input.taskMode, // People OSINT is always goal mode; undefined is dropped by JSON.stringify for security
       coverage_profile: !peopleOsint && input.taskMode === "coverage" ? input.coverageProfile : undefined,
       intercept_rules: peopleOsint ? undefined : (input.interceptRules ?? []), // task-level asset interception rules
       credentials: peopleOsint ? undefined : (input.credentials ?? []), // test accounts declared at creation; an empty password = the agent generates and records it (#3)

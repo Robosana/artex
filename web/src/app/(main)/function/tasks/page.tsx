@@ -35,6 +35,7 @@ import {
   PlusIcon,
   SaveIcon,
   SearchIcon,
+  ShieldAlertIcon,
   SlidersHorizontalIcon,
   StarIcon,
   TagsIcon,
@@ -50,6 +51,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskTemplateControls, type TaskTemplateDrafts } from "@/components/task-template-controls";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -1221,6 +1223,7 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="font-medium">
         <div className="flex max-w-xs items-center gap-2">
           <TaskNameEditor task={task} onRename={onRename} />
+          {task.task_focus === "people_osint" && <Badge variant="secondary">{t("People OSINT")}</Badge>}
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="size-4 shrink-0 text-primary" aria-label={t("Pinned")} />}
         </div>
@@ -1248,23 +1251,32 @@ const TaskRow = React.memo(function TaskRow({
         )}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
-        {(() => {
-          const f = task.findings;
-          const total = f ? f.critical + f.high + f.medium + f.low : 0;
-          if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
-          const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
-          return (
-            <span className="whitespace-nowrap font-medium" title={t("Critical / High / Medium / Low")}>
-              {seg(f.critical, "text-rose-600 dark:text-rose-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.high, "text-red-600 dark:text-red-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.medium, "text-amber-600 dark:text-amber-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.low, "text-slate-600 dark:text-slate-400")}
-            </span>
-          );
-        })()}
+        {task.task_focus === "people_osint" ? (
+          <span
+            className="text-muted-foreground"
+            title={t("People OSINT tasks produce leads, not vulnerability findings")}
+          >
+            —
+          </span>
+        ) : (
+          (() => {
+            const f = task.findings;
+            const total = f ? f.critical + f.high + f.medium + f.low : 0;
+            if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
+            const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
+            return (
+              <span className="whitespace-nowrap font-medium" title={t("Critical / High / Medium / Low")}>
+                {seg(f.critical, "text-rose-600 dark:text-rose-400")}
+                <span className="text-muted-foreground">/</span>
+                {seg(f.high, "text-red-600 dark:text-red-400")}
+                <span className="text-muted-foreground">/</span>
+                {seg(f.medium, "text-amber-600 dark:text-amber-400")}
+                <span className="text-muted-foreground">/</span>
+                {seg(f.low, "text-slate-600 dark:text-slate-400")}
+              </span>
+            );
+          })()
+        )}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
         {task.in_flight && task.in_flight > 0 ? (
@@ -3255,7 +3267,11 @@ function CreateTaskSheet({
 
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
-      toast.error(t("Please fill in the description and goal"));
+      toast.error(
+        isPeopleOsint
+          ? t("Please fill in the subject and research objective")
+          : t("Please fill in the description and goal"),
+      );
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
@@ -3277,13 +3293,13 @@ function CreateTaskSheet({
         llmProfileIds: llmProfileIDs.map(Number),
         llmRotate,
         sourceTaskIds: isPeopleOsint ? [] : sourceTaskIDs,
-        companyIds: companyIDs,
+        companyIds: isPeopleOsint ? [] : companyIDs,
         timeoutSeconds: timeoutSec,
         seedFirstIntent: isPeopleOsint ? false : seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled: isPeopleOsint ? false : coverageEnabled,
         taskFocus,
-        taskMode: isPeopleOsint ? undefined : securityTaskMode,
+        taskMode: isPeopleOsint ? "goal" : securityTaskMode,
         coverageProfile: isPeopleOsint ? undefined : securityCoverageProfile,
         targetGate: isPeopleOsint ? false : securityTargetGate,
         turbo: isPeopleOsint ? false : turbo, // always sent explicitly because the server defaults omitted turbo to true
@@ -3327,9 +3343,13 @@ function CreateTaskSheet({
         className="w-full! max-w-none! gap-0 p-0 sm:w-[45vw]! sm:max-w-[45vw]!"
       >
         <SheetHeader className="border-b p-6">
-          <SheetTitle>{t("New task")}</SheetTitle>
+          <SheetTitle>{isPeopleOsint ? t("New People OSINT task") : t("New task")}</SheetTitle>
           <SheetDescription>
-            {t("Fill in the test target and goal; advanced parameters can be expanded as needed.")}
+            {isPeopleOsint
+              ? t(
+                  "Research a person using public, unauthenticated sources. Provide the subject and research objective; advanced parameters can be expanded as needed.",
+                )
+              : t("Fill in the test target and goal; advanced parameters can be expanded as needed.")}
           </SheetDescription>
         </SheetHeader>
 
@@ -3339,7 +3359,7 @@ function CreateTaskSheet({
               <FieldLabel htmlFor="task-focus">{t("Task focus")}</FieldLabel>
               <NativeSelect
                 id="task-focus"
-                className="w-80"
+                className="w-full sm:w-80"
                 value={taskFocus}
                 onChange={(e) =>
                   dispatch({ type: "formFieldChanged", patch: { taskFocus: e.target.value as TaskFocus } })
@@ -3349,6 +3369,17 @@ function CreateTaskSheet({
                 <NativeSelectOption value="people_osint">{t("People OSINT")}</NativeSelectOption>
               </NativeSelect>
             </Field>
+            {isPeopleOsint && (
+              <Alert>
+                <ShieldAlertIcon />
+                <AlertTitle>{t("People OSINT safety and authorization")}</AlertTitle>
+                <AlertDescription>
+                  {t(
+                    "Use only public, unauthenticated sources: no logins, bypass, breach corpora, contacting people, or active scanning. Matches are leads, not identity proof. Only research people you are authorized to investigate.",
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
             {!isPeopleOsint && (
               <TaskTemplateControls
                 drafts={templateDrafts}
@@ -3378,7 +3409,11 @@ function CreateTaskSheet({
               <Label htmlFor="name">{t("Name (optional)")}</Label>
               <Input
                 id="name"
-                placeholder={t("A recognizable name for the task, e.g. Acme website penetration test")}
+                placeholder={
+                  isPeopleOsint
+                    ? t("A recognizable name for the task, e.g. Jane Doe public exposure review")
+                    : t("A recognizable name for the task, e.g. Acme website penetration test")
+                }
                 value={name}
                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
               />

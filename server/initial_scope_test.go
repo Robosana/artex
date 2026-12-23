@@ -293,6 +293,28 @@ func TestCreateTaskSeedsInitialGoalOperatorScopeWithGuardrails(t *testing.T) {
 	}
 }
 
+func TestPeopleOSINTTaskDoesNotSeedNetworkScope(t *testing.T) {
+	g := newGateServer(t)
+	goal := "Research the public footprint of Alice Example, including https://app.example.com/profile and corroborating public sources."
+	code, body := g.do(t, "POST", "/api/tasks", `{"description":"Alice Example, alice@example.com","goal":`+jsonQuote(goal)+`,"task_focus":"people_osint","target_gate":true,"turbo":true}`)
+	id, _ := body["id"].(string)
+	if code != 201 || id == "" {
+		t.Fatalf("create People OSINT task: %d %v", code, body)
+	}
+	g.cleanupTask(t, id)
+	if body["target_gate"] != false || body["turbo"] != false {
+		t.Fatalf("People OSINT security controls were not forced off: %v", body)
+	}
+	n, _ := strconv.ParseInt(id, 10, 64)
+	rows, err := g.m.pg.Assets().ListTaskScope(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("People OSINT task seeded network scope: %+v", rows)
+	}
+}
+
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

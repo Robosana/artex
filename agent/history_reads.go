@@ -50,8 +50,13 @@ func (t *ToolSet) nodeDetails(requested []int64) (actool.Result, error) {
 	}
 	var nodes []*db.Node
 	var notFound []int64
+	var blocked []int64
 	for _, id := range ids {
 		if n := found[id]; n != nil {
+			if !t.osintNodeAllowed(n) {
+				blocked = append(blocked, id)
+				continue
+			}
 			nodes = append(nodes, n)
 		} else {
 			notFound = append(notFound, id)
@@ -82,6 +87,10 @@ func (t *ToolSet) nodeDetails(requested []int64) (actool.Result, error) {
 	if len(notFound) > 0 {
 		result["not_found"] = notFound
 		notice = append(notice, "The ids in not_found are not exploration nodes of this task or its directly related tasks. If you meant assets, use list_assets.")
+	}
+	if len(blocked) > 0 {
+		result["blocked"] = blocked
+		notice = append(notice, "People OSINT node_detail returns only research facts, goals, intents and hints; security nodes are not available.")
 	}
 	if len(omitted) > 0 {
 		result["omitted_ids"] = omitted

@@ -733,6 +733,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		ctx = WithWireUpstreamProxy(ctx, w.wireProxy)
 	}
 	tsx := NewToolSet(ts, name)
+	tsx.SetFocus(w.focus)
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)
 	}
@@ -798,8 +799,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// Filter after augmentation: DB-injected domain tools, MCP, and skills
 		// must not leak in. people_osint_check (server-injected) and the
 		// Read/Write/Edit/LS/sleep file tools are allowlisted. OSINT has no
-		// arbitrary WebFetch; discovery/verification use web_search and the
-		// fixed public-API checker.
+		// arbitrary WebFetch; discovery/verification go through people_osint_check
+		// (ARTEX's configured web search plus fixed public APIs).
 		tools = filterOSINTWorkerTools(tools)
 		def = osintDeferredInfo(def)
 	}
@@ -824,13 +825,19 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	workerEnv := newDataEnvelope()
 	var overview string
-	if workerFullOverviewEnabled() {
+	if osint {
+		overview = renderWorkerGraphOverview(osintPlannerOverview(tsx.graphOverviewDataFor(ctx, false)), workerEnv)
+	} else if workerFullOverviewEnabled() {
 		overview = renderWorkerGraphOverview(tsx.graphOverviewDataFor(ctx, false), workerEnv)
 	} else {
 		overview = renderWorkerIntentProjection(tsx.buildWorkerIntentProjection(ctx, intent), workerEnv)
 	}
 	overview += workerEnv.wrap("intent_references", tsx.renderIntentReferences(ctx, intent.ID))
-	if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx), workerEnv); brief != "" {
+	briefData := tsx.taskBriefData(ctx)
+	if osint {
+		briefData = tsx.osintTaskBriefData(ctx)
+	}
+	if brief := renderWorkerTaskBrief(briefData, workerEnv); brief != "" {
 		if strings.TrimSpace(overview) == "" {
 			overview = workerEnv.intro() + brief
 		} else {

@@ -168,6 +168,9 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// focus is the task workflow (security or people_osint). OSINT runs use it to
+	// keep credentials and security-only graph context out of tool results.
+	focus string
 	// frontierSummaryFn overrides DB frontier loading in unit tests.
 	frontierSummaryFn func(int64) (*db.CoverageFrontierReport, error)
 	// workBase is the data directory the run directories live in, the base of the
@@ -241,6 +244,10 @@ func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
 
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
 func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
+
+// SetFocus records the task workflow so read tools can keep security-only
+// context (credentials, findings, asset scope) out of people-OSINT runs.
+func (t *ToolSet) SetFocus(focus string) { t.focus = normalizeAgentFocus(focus) }
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -510,6 +517,18 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 		})
 }
 
+// osintGraphOverview is the people-OSINT read model: research goals, facts,
+// intents, hints and continuations, with credentials, findings, asset scope and
+// cross-task security context removed before the model sees them.
+func (t *ToolSet) osintGraphOverview() actool.CoreTool {
+	return t.readExpTool("graph_overview",
+		"(Research graph) public-source research snapshot: goals, facts, open/running/recent intents, hints, cold digests, and planning continuations. Security findings, assets, credentials, and cross-task scope are not part of a People OSINT task.",
+		obj(map[string]any{}),
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			return jsonResult(osintPlannerOverview(t.graphOverviewDataFor(ctx, true)))
+		})
+}
+
 // graphOverviewData computes the distilled situational snapshot shared by the
 // graph_overview tool and the planner's wake-up prompt (which pre-injects it so
 // the model needn't spend a turn calling the tool — every plan round starts with
@@ -573,10 +592,13 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 	// Task credentials (#3): test accounts for this target, user-declared (e.g. a
 	// program alias) plus accounts recorded by earlier runs. Surfaced every round so
 	// authenticated testing reuses them instead of re-registering, and so accounts
-	// this run registers get saved back (see save_task_credential).
-	if creds := t.taskCredentialOverview(); creds != nil {
-		out["task_credentials"] = creds
-		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	// this run registers get saved back (see save_task_credential). People-OSINT is
+	// public-source research only, so credentials never enter its context.
+	if !isPeopleOSINTFocus(t.focus) {
+		if creds := t.taskCredentialOverview(); creds != nil {
+			out["task_credentials"] = creds
+			out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+		}
 	}
 	return out
 }
@@ -1432,6 +1454,9 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 			if n == nil {
 				return actool.Errorf(fmt.Sprintf("exploration node %d not found. If you meant an asset, use list_assets (assets and exploration nodes are different id spaces; an asset id cannot be passed to node_detail).", id)), nil
 			}
+			if !t.osintNodeAllowed(n) {
+				return actool.Errorf("node_detail is limited to research facts, goals, intents and hints in People OSINT tasks"), nil
+			}
 			if err := t.ts.PopulateFindingTrafficIDs([]*db.Node{n}); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -1466,6 +1491,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
+	if isPeopleOSINTFocus(t.focus) && len(it.AssetIDs) > 0 {
+		return 0, fmt.Errorf("asset_ids are not valid for People OSINT research intents; use only the operator-supplied research subject")
+	}
 	if err := t.checkClosedHypothesis(it); err != nil {
 		return 0, err
 	}
@@ -1486,6 +1514,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		n, err := t.ts.GetNodeWithSources(pidv)
 		if err != nil || n == nil {
 			return 0, fmt.Errorf("parent_id %d does not exist in this task or directly related tasks: parent_ids must be ids of existing [fact/finding] nodes; leave parent_ids empty for a top-level brand-new direction", pidv)
+		}
+		if isPeopleOSINTFocus(t.focus) && n.Kind != db.KindFact {
+			return 0, fmt.Errorf("parent_id %d is a %q node: People OSINT intents may only build on research facts", pidv, n.Kind)
 		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
 			return 0, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: intents can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; leave parent_ids empty for a top-level brand-new direction", pidv, n.Kind)
@@ -1732,11 +1763,17 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id must be a fact/finding node of this task (evidence from linked tasks cannot close this task's goals)"), nil
 			}
+			if isPeopleOSINTFocus(t.focus) && evidenceNode.Kind != db.KindFact {
+				return actool.Errorf("People OSINT goals can only be proven by research facts, not security findings"), nil
+			}
 			// A fact proves a goal only when it was directly observed AND carries
 			// server-verified task-scoped provenance (#124, F5, #602): missing,
 			// unverified, or retired provenance fails closed and keeps the goal open.
 			cp, isCap := isCapabilityNode(evidenceNode)
 			if isCap {
+				if isPeopleOSINTFocus(t.focus) {
+					return actool.Errorf("People OSINT goals cannot be proven by security capability nodes"), nil
+				}
 				if !cp.Verified || cp.Status != "held" {
 					return actool.Errorf(fmt.Sprintf("prove_goal refused: capability #%d is unverified (requires a proving finding, fact, or traffic reference)", ev)), nil
 				}
@@ -1849,6 +1886,9 @@ func (t *ToolSet) validateGoalEvidenceNode(ctx context.Context, goal int64, evid
 			wantOperator = false
 		default:
 			return fmt.Sprintf("prove_goal refused (fail-closed): fact %d source %q with provenance %q cannot prove a goal. Goal %d stays open: use a verified finding, a task-scoped recorded tool_output fact, or an operator_input fact.", ev, sourceRaw, provRaw, goal)
+		}
+		if isPeopleOSINTFocus(t.focus) && source != factSourceToolOutput {
+			return fmt.Sprintf("prove_goal refused: People OSINT goal %d requires an observed source=tool_output fact from a documented public API; %q is contextual or operator evidence and cannot prove it.", goal, sourceRaw)
 		}
 		var actID int64
 		if rawID, ok := fp["provenance_activity_id"].(float64); ok && rawID > 0 {
@@ -2342,9 +2382,20 @@ func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64) (int6
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, factNegationAudit{}, fmt.Errorf("summary must not be empty: every fact, including each batch item, requires its own one-sentence summary")
 	}
+	if isPeopleOSINTFocus(t.focus) {
+		if len(it.AssetIDs) > 0 || len(it.TestedAssetIDs) > 0 {
+			return 0, factNegationAudit{}, fmt.Errorf("asset ids are not valid on People OSINT facts; record the public-source evidence instead")
+		}
+		if len(it.Grants) > 0 {
+			return 0, factNegationAudit{}, fmt.Errorf("capability grants are not valid on People OSINT facts")
+		}
+	}
 	source, err := normalizeFactSource(it.Source)
 	if err != nil {
 		return 0, factNegationAudit{}, err
+	}
+	if isPeopleOSINTFocus(t.focus) && source == factSourceTargetResponse {
+		return 0, factNegationAudit{}, fmt.Errorf("source=target_response is not valid for People OSINT; use tool_output, third_party_intel, operator_input or inference")
 	}
 	anchors, err := it.factAssetAnchors()
 	if err != nil {
@@ -2604,6 +2655,9 @@ type hintItem struct {
 // anchored to assets; returns the id. Its origin is t.worker, the agent that wrote
 // it: "human" for the main-agent chat, "orchestrator" for cross-task orchestration.
 func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
+	if isPeopleOSINTFocus(t.focus) && (len(it.AssetIDs) > 0 || len(it.TrafficRefs) > 0) {
+		return 0, fmt.Errorf("asset and traffic references are not valid on People OSINT hints")
+	}
 	if len(it.TrafficRefs) > 0 && !findingTrafficBindingEnabled() {
 		return 0, fmt.Errorf("automatic agent traffic binding is off; the hint carrying traffic_refs was not saved — enable it in system settings, or hand over text only")
 	}
@@ -2647,6 +2701,9 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	}
 	payload := map[string]any{"text": text}
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
+		if isPeopleOSINTFocus(t.focus) {
+			return 0, fmt.Errorf("vulnerability classes are not valid on People OSINT goals")
+		}
 		payload["vulnclass"] = vc
 	}
 	origin := t.worker

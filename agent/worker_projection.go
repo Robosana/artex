@@ -727,6 +727,7 @@ func compactHeldCapability(n *db.Node, cap capabilityPayload) map[string]any {
 }
 
 func (t *ToolSet) buildWorkerIntentProjection(ctx context.Context, intent *db.Node) WorkerIntentProjection {
+	osint := isPeopleOSINTFocus(t.focus)
 	proj := WorkerIntentProjection{
 		TargetFacts:    []map[string]any{},
 		TargetFindings: []map[string]any{},
@@ -796,21 +797,24 @@ func (t *ToolSet) buildWorkerIntentProjection(ctx context.Context, intent *db.No
 
 	// 2. Findings: retain findings matching target hosts or asset anchors
 	// (or latest 8 if hostless/assetless) so workers avoid filing duplicates.
-	if findings, err := t.ts.ListByKind(db.KindFinding, 100); err == nil {
-		omitted := 0
-		for _, fd := range findings {
-			matched := !hasTargetScope || refSet[fd.ID] || anchoredNodes[fd.ID] || assetIDsOverlap(fd.Anchors, targetAssetSet) || hostMatchesText(proj.TargetHosts, string(fd.Payload))
-			if !matched {
-				omitted++
-				continue
+	// People-OSINT has no findings, so skip this security-only projection.
+	if !osint {
+		if findings, err := t.ts.ListByKind(db.KindFinding, 100); err == nil {
+			omitted := 0
+			for _, fd := range findings {
+				matched := !hasTargetScope || refSet[fd.ID] || anchoredNodes[fd.ID] || assetIDsOverlap(fd.Anchors, targetAssetSet) || hostMatchesText(proj.TargetHosts, string(fd.Payload))
+				if !matched {
+					omitted++
+					continue
+				}
+				if len(proj.TargetFindings) < workerProjectionMaxFindings {
+					proj.TargetFindings = append(proj.TargetFindings, compactFinding(fd))
+				} else {
+					omitted++
+				}
 			}
-			if len(proj.TargetFindings) < workerProjectionMaxFindings {
-				proj.TargetFindings = append(proj.TargetFindings, compactFinding(fd))
-			} else {
-				omitted++
-			}
+			proj.OmittedFindings = omitted
 		}
-		proj.OmittedFindings = omitted
 	}
 
 	// 3. Open coverage frontier cells matching this intent's assets or target
@@ -819,7 +823,7 @@ func (t *ToolSet) buildWorkerIntentProjection(ctx context.Context, intent *db.No
 	// Load up to the task's hard frontier cap so large tasks never drop an
 	// intent's own asset cells, and prioritize exact asset_id matches before
 	// broader host matches.
-	if !t.coverageDisabled {
+	if !osint && !t.coverageDisabled {
 		if rep, err := t.loadCoverageFrontier(db.MaxFrontierCellsPerTask); err == nil && rep != nil && rep.TaskMode == db.TaskModeCoverage {
 			var assetCells, hostCells []db.FrontierCell
 			for _, cell := range rep.TopUncovered {

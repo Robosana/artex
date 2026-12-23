@@ -122,10 +122,13 @@ function StatCard({
   );
 }
 
-export function OverviewTab({ taskId }: { taskId: string }) {
+export function OverviewTab({ taskId, focus }: { taskId: string; focus?: string }) {
   const [state, dispatch] = React.useReducer(overviewTabReducer, initialOverviewTabState);
   const { data, rerunning, modelTokens } = state;
   const { task, stats, intents, findings, coverage, frontier } = data;
+  // Focus comes from the already-loaded parent task so the OSINT layout and
+  // request set are correct on the first render.
+  const isPeopleOsint = focus === "people_osint";
   const { cell: waiveCell, reason: waiveReason } = state.frontierWaive;
   const { pending: waiveBusy, error: waiveErr } = state.requests.frontierWaive;
   // Test scope list + add-form state.
@@ -356,7 +359,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           api.task(taskId),
           api.stats(taskId),
           api.intents(taskId),
-          api.findings(taskId),
+          isPeopleOsint ? Promise.resolve([]) : api.findings(taskId),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -376,30 +379,34 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           intents: intentsResp,
           findings: findingsResp,
         });
-        // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others. GET /tasks/{id}/coverage already embeds
-        // `frontier` in coverage mode; only fall back to /coverage/frontier if absent.
-        api
-          .taskCoverage(taskId)
-          .then((c) => {
-            if (cancelled) return;
-            dispatch({ type: "coverageLoaded", coverage: c });
-            if (c.frontier) {
-              dispatch({ type: "frontierLoaded", frontier: c.frontier });
-            } else if (taskResp.task_mode === "coverage") {
-              api
-                .taskCoverageFrontier(taskId)
-                .then((f) => {
-                  if (!cancelled) dispatch({ type: "frontierLoaded", frontier: f });
-                })
-                .catch(() => {
-                  // Degrade gracefully when frontier endpoint is unavailable or transient.
-                });
-            }
-          })
-          .catch(() => {
-            // A transient coverage failure is retried by the next poll.
-          });
+        // Coverage and findings are security-assessment state. Keep them out of the
+        // People OSINT request set entirely; the research views use goals/intents.
+        if (!isPeopleOsint) {
+          // coverage is independent + may 503 when no asset store — fetch separately so
+          // its failure never blocks the others. GET /tasks/{id}/coverage already embeds
+          // `frontier` in coverage mode; only fall back to /coverage/frontier if absent.
+          api
+            .taskCoverage(taskId)
+            .then((c) => {
+              if (cancelled) return;
+              dispatch({ type: "coverageLoaded", coverage: c });
+              if (c.frontier) {
+                dispatch({ type: "frontierLoaded", frontier: c.frontier });
+              } else if (taskResp.task_mode === "coverage") {
+                api
+                  .taskCoverageFrontier(taskId)
+                  .then((f) => {
+                    if (!cancelled) dispatch({ type: "frontierLoaded", frontier: f });
+                  })
+                  .catch(() => {
+                    // Degrade gracefully when frontier endpoint is unavailable or transient.
+                  });
+              }
+            })
+            .catch(() => {
+              // A transient coverage failure is retried by the next poll.
+            });
+        }
       } catch {
         // transient errors are ignored; the next poll will retry
       } finally {
@@ -408,7 +415,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     };
 
     void load();
-    void loadScope();
+    if (!isPeopleOsint) void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
@@ -422,13 +429,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       cancelled = true;
       stopPolling();
     };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [taskId, isPeopleOsint, loadScope, loadTokens, loadGoals, loadConstraints]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
-  const isPeopleOsint = task?.task_focus === "people_osint";
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   const frontierPct = frontier ? frontierProgressPct(frontier) : null;
   const submitFrontierWaive = async () => {
@@ -494,7 +500,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="h-7 min-w-56 flex-1 text-sm"
-              placeholder={t("Add a goal, e.g. 'gain unauthorized access with an admin account'")}
+              placeholder={
+                isPeopleOsint
+                  ? t("Add a research goal, e.g. 'map the person's public footprint and known affiliations'")
+                  : t("Add a goal, e.g. 'gain unauthorized access with an admin account'")
+              }
               value={goalText}
               onChange={(e) => dispatch({ type: "goalFormChanged", patch: { text: e.target.value } })}
               onKeyDown={(e) => {
@@ -502,16 +512,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               }}
               disabled={goalBusy}
             />
-            <Input
-              className="h-7 w-32 text-sm"
-              placeholder={t("Vulnerability class (optional)")}
-              value={goalVuln}
-              onChange={(e) => dispatch({ type: "goalFormChanged", patch: { vulnclass: e.target.value } })}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void addGoal();
-              }}
-              disabled={goalBusy}
-            />
+            {!isPeopleOsint && (
+              <Input
+                className="h-7 w-32 text-sm"
+                placeholder={t("Vulnerability class (optional)")}
+                value={goalVuln}
+                onChange={(e) => dispatch({ type: "goalFormChanged", patch: { vulnclass: e.target.value } })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void addGoal();
+                }}
+                disabled={goalBusy}
+              />
+            )}
             <Button size="sm" variant="outline" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal()}>
               <PlusIcon className="size-3.5" /> {t("Add")}
             </Button>
@@ -568,17 +580,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       disabled={goalBusy}
                       autoFocus
                     />
-                    <Input
-                      className="h-7 w-32 text-sm"
-                      placeholder={t("Vulnerability class (optional)")}
-                      value={editVuln}
-                      onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { vulnclass: e.target.value } })}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditGoal(g);
-                        if (e.key === "Escape") dispatch({ type: "goalEditCancelled" });
-                      }}
-                      disabled={goalBusy}
-                    />
+                    {!isPeopleOsint && (
+                      <Input
+                        className="h-7 w-32 text-sm"
+                        placeholder={t("Vulnerability class (optional)")}
+                        value={editVuln}
+                        onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { vulnclass: e.target.value } })}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void saveEditGoal(g);
+                          if (e.key === "Escape") dispatch({ type: "goalEditCancelled" });
+                        }}
+                        disabled={goalBusy}
+                      />
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -602,7 +616,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   <div key={g.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
                     <StatusBadge domain="goal" value={g.state} />
                     <span className="min-w-0 flex-1 break-words">{g.text}</span>
-                    {g.vulnclass && (
+                    {!isPeopleOsint && g.vulnclass && (
                       <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
                         {g.vulnclass}
                       </span>
@@ -659,9 +673,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </div>
           ) : (
             <p className="text-muted-foreground text-sm">
-              {t(
-                "No goals yet. Once added, the planner dispatches exploration intents from them and judges completion.",
-              )}
+              {isPeopleOsint
+                ? t(
+                    "No research goals yet. Once added, the planner dispatches research intents from them and judges completion.",
+                  )
+                : t(
+                    "No goals yet. Once added, the planner dispatches exploration intents from them and judges completion.",
+                  )}
             </p>
           )}
         </CardContent>
@@ -807,7 +825,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       {!isPeopleOsint && <TaskInterceptRulesCard taskId={taskId} />}
-      {task?.task_mode === "coverage" && frontier && (
+      {!isPeopleOsint && task?.task_mode === "coverage" && frontier && (
         <Card>
           <CardHeader>
             <CardTitle className="flex flex-wrap items-center gap-2 text-base">
@@ -941,61 +959,64 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
-      {coverage && coverage.enabled && (coverage.scope_rows > 0 || (coverage.gaps?.length ?? 0) > 0) && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <TargetIcon className="size-4 text-emerald-500" /> {t("Asset test coverage")}
-              <span className="text-muted-foreground text-xs font-normal">
-                {t("(rough estimate, for reference only)")}
-              </span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex items-baseline gap-3">
-              <span className="text-2xl font-semibold tabular-nums">
-                {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "—"}
-              </span>
-              <span className="text-muted-foreground text-sm">
-                {t("Tested {tested} / in scope {total}", { tested: coverage.tested, total: coverage.denominator })}
-              </span>
-            </div>
-            {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
-            {coverage.by_type.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 text-xs">
-                {coverage.by_type.map((b) => (
-                  <span key={b.type} className="bg-muted rounded px-1.5 py-0.5">
-                    <span className="text-muted-foreground">
-                      {(taskAssetTypeLabel as (x: NewAssetType) => string | undefined)(b.type as NewAssetType) ||
-                        b.type}
-                    </span>{" "}
-                    <span className="tabular-nums font-medium">
-                      {b.tested}/{b.total}
+      {!isPeopleOsint &&
+        coverage &&
+        coverage.enabled &&
+        (coverage.scope_rows > 0 || (coverage.gaps?.length ?? 0) > 0) && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <TargetIcon className="size-4 text-emerald-500" /> {t("Asset test coverage")}
+                <span className="text-muted-foreground text-xs font-normal">
+                  {t("(rough estimate, for reference only)")}
+                </span>
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-3">
+              <div className="flex items-baseline gap-3">
+                <span className="text-2xl font-semibold tabular-nums">
+                  {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "—"}
+                </span>
+                <span className="text-muted-foreground text-sm">
+                  {t("Tested {tested} / in scope {total}", { tested: coverage.tested, total: coverage.denominator })}
+                </span>
+              </div>
+              {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
+              {coverage.by_type.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {coverage.by_type.map((b) => (
+                    <span key={b.type} className="bg-muted rounded px-1.5 py-0.5">
+                      <span className="text-muted-foreground">
+                        {(taskAssetTypeLabel as (x: NewAssetType) => string | undefined)(b.type as NewAssetType) ||
+                          b.type}
+                      </span>{" "}
+                      <span className="tabular-nums font-medium">
+                        {b.tested}/{b.total}
+                      </span>
                     </span>
-                  </span>
-                ))}
-              </div>
-            )}
-            {coverage.completeness && !coverage.completeness.complete && (
-              <p className="text-muted-foreground text-xs">{coverage.completeness.caveat}</p>
-            )}
-            {coverage.gaps && (
-              <div className="text-xs">
-                <span className="font-medium">{t("Coverage gaps: {count}", { count: coverage.gaps.length })}</span>
-                <ul className="text-muted-foreground mt-1 list-disc ps-4">
-                  {coverage.gaps.map((g, i) => (
-                    <li key={i}>
-                      {t(g.kind)} {g.surface ? g.surface + " " : ""}
-                      {g.risk_area}
-                      {g.vector ? ` [vector=${g.vector}]` : ""}
-                    </li>
                   ))}
-                </ul>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )}
+                </div>
+              )}
+              {coverage.completeness && !coverage.completeness.complete && (
+                <p className="text-muted-foreground text-xs">{coverage.completeness.caveat}</p>
+              )}
+              {coverage.gaps && (
+                <div className="text-xs">
+                  <span className="font-medium">{t("Coverage gaps: {count}", { count: coverage.gaps.length })}</span>
+                  <ul className="text-muted-foreground mt-1 list-disc ps-4">
+                    {coverage.gaps.map((g, i) => (
+                      <li key={i}>
+                        {t(g.kind)} {g.surface ? g.surface + " " : ""}
+                        {g.risk_area}
+                        {g.vector ? ` [vector=${g.vector}]` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        )}
       {/* LLM token usage: grouped by model, data from llm_records (requires LLM recording enabled). */}
       <Card>
         <CardHeader>
@@ -1222,7 +1243,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <TargetIcon className="size-4" /> {t("Running intents")}
+              <TargetIcon className="size-4" /> {isPeopleOsint ? t("Running research intents") : t("Running intents")}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -1232,52 +1253,105 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
               </div>
             ))}
-            {running.length === 0 && <p className="text-sm text-muted-foreground">{t("No running intents")}</p>}
+            {running.length === 0 && (
+              <p className="text-sm text-muted-foreground">
+                {isPeopleOsint ? t("No running research intents") : t("No running intents")}
+              </p>
+            )}
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-amber-500" /> {t("Needs attention")}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="grid grid-cols-2 gap-3 text-sm">
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">{t("Confirmed vulnerabilities")}</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
-              <div className="text-xs text-muted-foreground">{t("Running")}</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
-              <div className="text-xs text-muted-foreground">{t("frontier open")}</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
-              <div className="text-xs text-muted-foreground">{t("Blocked intents")}</div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <BugIcon className="size-4 text-red-500" /> {t("Recent findings")}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            {taskFindings.slice(0, 6).map((f) => (
-              <div key={f.id} className="flex items-center gap-2 text-sm">
-                <StatusBadge domain="severity" value={f.severity} dot />
-                <span className="min-w-0 flex-1 truncate">{f.summary}</span>
+        {isPeopleOsint ? (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <ActivityIcon className="size-4 text-blue-500" /> {t("Research progress")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid grid-cols-2 gap-3 text-sm">
+              <div>
+                <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
+                <div className="text-xs text-muted-foreground">{t("Open research intents")}</div>
               </div>
-            ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">{t("No findings yet")}</p>}
-          </CardContent>
-        </Card>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
+                <div className="text-xs text-muted-foreground">{t("Running research intents")}</div>
+              </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
+                <div className="text-xs text-muted-foreground">{t("Blocked research intents")}</div>
+              </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums">
+                  {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+                </div>
+                <div className="text-xs text-muted-foreground">{t("Goals met")}</div>
+              </div>
+            </CardContent>
+          </Card>
+        ) : (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <AlertTriangleIcon className="size-4 text-amber-500" /> {t("Needs attention")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid grid-cols-2 gap-3 text-sm">
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
+                <div className="text-xs text-muted-foreground">{t("Confirmed vulnerabilities")}</div>
+              </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
+                <div className="text-xs text-muted-foreground">{t("Running")}</div>
+              </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
+                <div className="text-xs text-muted-foreground">{t("frontier open")}</div>
+              </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
+                <div className="text-xs text-muted-foreground">{t("Blocked intents")}</div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {isPeopleOsint ? (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <ListChecksIcon className="size-4 text-primary" /> {t("Open research intents")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              {open.slice(0, 6).map((i) => (
+                <div key={i.id} className="flex items-center gap-2 text-sm">
+                  <StatusBadge domain="intent" value={i.state} />
+                  <span className="min-w-0 flex-1 truncate">{i.payload}</span>
+                </div>
+              ))}
+              {open.length === 0 && <p className="text-sm text-muted-foreground">{t("No open research intents")}</p>}
+            </CardContent>
+          </Card>
+        ) : (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <BugIcon className="size-4 text-red-500" /> {t("Recent findings")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              {taskFindings.slice(0, 6).map((f) => (
+                <div key={f.id} className="flex items-center gap-2 text-sm">
+                  <StatusBadge domain="severity" value={f.severity} dot />
+                  <span className="min-w-0 flex-1 truncate">{f.summary}</span>
+                </div>
+              ))}
+              {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">{t("No findings yet")}</p>}
+            </CardContent>
+          </Card>
+        )}
       </div>
 
       {/* Blocked intents — errored/blocked intents (e.g. LLM network issues) that can be re-run in one click: set back to open,
@@ -1286,7 +1360,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card className="border-red-500/30">
           <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-red-500" /> {t("Blocked/errored intents")}
+              <AlertTriangleIcon className="size-4 text-red-500" />{" "}
+              {isPeopleOsint ? t("Blocked/errored research intents") : t("Blocked/errored intents")}
               <span className="text-xs font-normal text-muted-foreground">
                 {t("({count} in total, re-runnable)", { count: blocked.length })}
               </span>
@@ -1325,16 +1400,29 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       )}
 
       {/* Stat cards */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
-        <StatCard label={t("Open intents")} value={open.length} icon={ShieldCheckIcon} sub={t("frontier open")} />
-        <StatCard label={t("Confirmed findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
-        <StatCard
-          label={t("Total intents")}
-          value={intents.length}
-          icon={AlertTriangleIcon}
-          sub={t("all intents of this task")}
-        />
-      </div>
+      {isPeopleOsint ? (
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <StatCard label={t("Open research intents")} value={open.length} icon={ListChecksIcon} />
+          <StatCard label={t("Running research intents")} value={running.length} icon={ActivityIcon} />
+          <StatCard label={t("Blocked research intents")} value={blocked.length} icon={AlertTriangleIcon} />
+          <StatCard
+            label={t("Goals met")}
+            value={`${task?.goals_met ?? 0}/${task?.goals_total ?? 0}`}
+            icon={TargetIcon}
+          />
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+          <StatCard label={t("Open intents")} value={open.length} icon={ShieldCheckIcon} sub={t("frontier open")} />
+          <StatCard label={t("Confirmed findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
+          <StatCard
+            label={t("Total intents")}
+            value={intents.length}
+            icon={AlertTriangleIcon}
+            sub={t("all intents of this task")}
+          />
+        </div>
+      )}
     </div>
   );
 }

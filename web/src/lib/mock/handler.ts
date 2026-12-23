@@ -45,6 +45,11 @@ const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
 
+export function getMockTaskFocus(taskID?: string): string | undefined {
+  if (!taskID) return undefined;
+  return mockTasks.find((task) => task.id === taskID)?.task_focus;
+}
+
 export function getMockTargetGatePosture(
   tasks: readonly (Pick<Task, "status" | "target_gate" | "turbo"> & { target_gate_opt_out?: boolean })[],
 ) {
@@ -1225,6 +1230,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (categoryID !== undefined && !category) throw new Error("task category not found");
     const requestedTargetGate = typeof b.target_gate === "boolean" ? b.target_gate : undefined;
     const hasScope = companyIDs.length > 0 || (Array.isArray(b.intercept_rules) && b.intercept_rules.length > 0);
+    const taskFocus = b.task_focus === "people_osint" ? "people_osint" : "security";
+    const peopleOsint = taskFocus === "people_osint";
     const created: Task & { target_gate_opt_out?: boolean } = {
       id,
       name: String(b.name ?? ""),
@@ -1233,9 +1240,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       description: String(b.description ?? "New task"),
       goal: String(b.goal ?? ""),
       status: "created",
-      target_gate: requestedTargetGate ?? hasScope,
-      target_gate_opt_out: requestedTargetGate === false,
-      turbo: b.turbo !== false,
+      task_focus: taskFocus,
+      task_mode: !peopleOsint && b.task_mode === "coverage" ? "coverage" : "goal",
+      coverage_enabled: peopleOsint ? false : b.coverage_enabled !== false,
+      target_gate: peopleOsint ? false : (requestedTargetGate ?? hasScope),
+      target_gate_opt_out: peopleOsint ? true : requestedTargetGate === false,
+      turbo: peopleOsint ? false : b.turbo !== false,
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
       paused: false,

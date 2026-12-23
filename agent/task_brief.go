@@ -203,6 +203,32 @@ func (t *ToolSet) taskBriefTool() actool.CoreTool {
 		})
 }
 
+// filterOSINTTaskBrief keeps only the research-relevant part of task_brief.
+// Host leases, hypotheses, capabilities and findings are security-assessment
+// state and must not leak into a public-source research worker's context.
+func filterOSINTTaskBrief(brief TaskBrief) TaskBrief {
+	brief.LeaseStatus = nil
+	brief.OpenHypotheses = nil
+	brief.CapabilitiesHeld = nil
+	brief.CapabilitiesRequired = nil
+	brief.LastFindings = nil
+	brief.LedgerTotals = map[string]int{}
+	return brief
+}
+
+func (t *ToolSet) osintTaskBriefData(ctx context.Context) TaskBrief {
+	return filterOSINTTaskBrief(t.taskBriefData(ctx))
+}
+
+func (t *ToolSet) osintTaskBriefTool() actool.CoreTool {
+	return readTool("task_brief",
+		"Read a compact public-source research summary: active research goals, open/running intents and holders, and the latest research facts with ids and one-line summaries.",
+		obj(map[string]any{}),
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			return jsonResult(t.osintTaskBriefData(ctx))
+		})
+}
+
 var mutatingIntentSummaryRe = regexp.MustCompile(`(?i)\b(post|put|patch|delete|mutate|upload|deploy|create|update|modify|submit|register|renew|retire|rotate|revoke|write|overwrite|tamper|exploit|trigger)\b`)
 
 func intentLooksMutating(summary string) bool {

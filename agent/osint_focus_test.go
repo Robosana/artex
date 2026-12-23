@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -303,5 +304,112 @@ func TestOSINTWorkerAddExtraTool(t *testing.T) {
 	names := osintToolNameSet(filterOSINTWorkerTools(base))
 	if !names["people_osint_check"] {
 		t.Fatal("server-injected people_osint_check was filtered out")
+	}
+}
+
+func TestOSINTPlannerOverviewDropsSecurityContext(t *testing.T) {
+	out := osintPlannerOverview(map[string]any{
+		"task_credentials":      []any{map[string]any{"username": "admin"}},
+		"task_credentials_note": "use for authenticated testing",
+		"related_tasks":         []any{map[string]any{"id": 2}},
+		"findings_total":        3,
+		"finding_list":          []any{map[string]any{"id": 9}},
+		"coverage":              map[string]any{"pct": 50},
+		"goals":                 []any{map[string]any{"text": "research"}},
+		"recent_facts":          []any{map[string]any{"summary": "lead"}},
+	})
+	for _, key := range []string{"task_credentials", "task_credentials_note", "related_tasks", "findings_total", "finding_list", "coverage"} {
+		if _, ok := out[key]; ok {
+			t.Fatalf("OSINT overview retained security field %q: %v", key, out[key])
+		}
+	}
+	for _, key := range []string{"goals", "recent_facts"} {
+		if _, ok := out[key]; !ok {
+			t.Fatalf("OSINT overview dropped research field %q", key)
+		}
+	}
+}
+
+func TestFilterOSINTTaskBriefDropsSecurityState(t *testing.T) {
+	out := filterOSINTTaskBrief(TaskBrief{
+		ActiveGoals:           []map[string]any{{"id": 1}},
+		OpenAndRunningIntents: []map[string]any{{"id": 2}},
+		LeaseStatus:           []intercept.LeaseStatus{{Host: "example.com"}},
+		OpenHypotheses:        []map[string]any{{"id": 3}},
+		CapabilitiesHeld:      []map[string]any{{"id": 4}},
+		CapabilitiesRequired:  []map[string]any{{"id": 5}},
+		LedgerTotals:          map[string]int{"open_hypotheses": 1},
+		LastFacts:             []map[string]any{{"id": 6}},
+		LastFindings:          []map[string]any{{"id": 7}},
+	})
+	if len(out.ActiveGoals) != 1 || len(out.OpenAndRunningIntents) != 1 || len(out.LastFacts) != 1 {
+		t.Fatalf("research fields were dropped: %+v", out)
+	}
+	if out.LeaseStatus != nil || out.OpenHypotheses != nil || out.CapabilitiesHeld != nil ||
+		out.CapabilitiesRequired != nil || out.LastFindings != nil || len(out.LedgerTotals) != 0 {
+		t.Fatalf("security state survived the OSINT task brief: %+v", out)
+	}
+}
+
+func TestOSINTWriteToolsRejectSecurityFields(t *testing.T) {
+	ts := NewToolSet(nil, "osint-test")
+	ts.SetFocus(db.TaskFocusPeopleOSINT)
+	asset := []json.RawMessage{json.RawMessage("1")}
+	if _, err := ts.addOneIntent(intentItem{Summary: "research", AssetIDs: asset}); err == nil {
+		t.Fatal("OSINT add_intent accepted asset_ids")
+	}
+	if _, err := ts.addOneHint(hintItem{Text: "lead", AssetIDs: asset}); err == nil {
+		t.Fatal("OSINT add_hint accepted asset_ids")
+	}
+	if _, err := ts.addOneGoal(goalItem{Text: "research", VulnClass: "sqli"}); err == nil {
+		t.Fatal("OSINT set_goals accepted a vulnerability class")
+	}
+	if _, _, err := ts.recordOneFactWithAudit(factItem{Summary: "lead", AssetIDs: asset}, 0); err == nil {
+		t.Fatal("OSINT record_fact accepted asset_ids")
+	}
+	if _, _, err := ts.recordOneFactWithAudit(factItem{Summary: "lead", Source: factSourceTargetResponse}, 0); err == nil {
+		t.Fatal("OSINT record_fact accepted target_response")
+	}
+	if _, _, err := ts.recordOneFactWithAudit(factItem{Summary: "lead", Grants: []capabilityGrant{{Verb: "read", Object: "admin"}}}, 0); err == nil {
+		t.Fatal("OSINT record_fact accepted capability grants")
+	}
+	if ts.osintNodeAllowed(&db.Node{Kind: db.KindFinding}) {
+		t.Fatal("OSINT node_detail allows security findings")
+	}
+	if !ts.osintNodeAllowed(&db.Node{Kind: db.KindFact}) {
+		t.Fatal("OSINT node_detail rejects research facts")
+	}
+}
+
+func TestOSINTGoalsRequirePublicAPIToolEvidence(t *testing.T) {
+	ts := NewToolSet(nil, "osint-test")
+	ts.SetFocus(db.TaskFocusPeopleOSINT)
+	operatorFact := &db.Node{
+		ID: 1, Kind: db.KindFact,
+		Payload: []byte(`{"source":"operator_input","confidence":"observed","provenance":"operator_input"}`),
+	}
+	if got := ts.validateGoalEvidenceNode(context.Background(), 2, operatorFact); !strings.Contains(got, "People OSINT") {
+		t.Fatalf("operator input proved an OSINT goal: %q", got)
+	}
+	contextualFact := &db.Node{
+		ID: 2, Kind: db.KindFact,
+		Payload: []byte(`{"source":"third_party_intel","confidence":"observed","provenance":"recorded_activity"}`),
+	}
+	if got := ts.validateGoalEvidenceNode(context.Background(), 2, contextualFact); got == "" {
+		t.Fatal("contextual web evidence proved an OSINT goal")
+	}
+}
+
+func TestOSINTWorkerProjectionOmitsFindings(t *testing.T) {
+	store := guardTaskStore(t)
+	addGuardNode(t, store, db.KindFinding, map[string]any{"summary": "security finding"}, "confirmed")
+	ts := NewToolSet(store, "worker")
+	ts.SetFocus(db.TaskFocusPeopleOSINT)
+	proj := ts.buildWorkerIntentProjection(context.Background(), nil)
+	if len(proj.TargetFindings) != 0 || proj.OmittedFindings != 0 {
+		t.Fatalf("OSINT projection contains findings: %+v", proj.TargetFindings)
+	}
+	if _, ok := proj.TaskFields["task_credentials"]; ok {
+		t.Fatal("OSINT projection contains task credentials")
 	}
 }

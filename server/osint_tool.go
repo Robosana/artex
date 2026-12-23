@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"github.com/Autumn-27/artex/osint"
 	actool "github.com/Autumn-27/norma/tool"
@@ -24,7 +26,7 @@ type peopleOSINTCheckInput struct {
 // people-OSINT worker. It is injected per task (never globally), and its input
 // is limited to operator-supplied subject identifiers: no URLs, endpoints,
 // proxies, credentials, or arbitrary search queries.
-func (s *Server) peopleOSINTCheckTool() actool.CoreTool {
+func (s *Server) peopleOSINTCheckTool(operatorTexts ...string) actool.CoreTool {
 	schema := objSchema(map[string]any{
 		"name":      strParam("full name explicitly supplied by the operator"),
 		"email":     strParam("email address explicitly supplied by the operator"),
@@ -38,7 +40,8 @@ func (s *Server) peopleOSINTCheckTool() actool.CoreTool {
 			"When discover=true (default), ARTEX's configured web search is used only to discover candidate profile URLs; "+
 			"raw search hits are never reported as accounts. Returns likely/possible/weak leads with source URLs and "+
 			"corroborating evidence, not proof of identity. Use only identifiers explicitly supplied by the operator; "+
-			"never invent identifiers or expand to other people.",
+			"never invent identifiers or expand to other people. The server rejects any identifier not present "+
+			"in the task subject/objective.",
 		schema,
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var input peopleOSINTCheckInput
@@ -51,16 +54,65 @@ func (s *Server) peopleOSINTCheckTool() actool.CoreTool {
 			if input.Discover != nil {
 				discover = *input.Discover
 			}
-			report, err := s.runOSINTCheck(ctx, osint.Subject{
+			subject := osint.NormalizeSubject(osint.Subject{
 				Name:      input.Name,
 				Email:     input.Email,
 				Usernames: input.Usernames,
 				Location:  input.Location,
 				Company:   input.Company,
-			}, discover)
+			})
+			if err := osint.ValidateSubject(subject); err != nil {
+				return actool.Errorf("people_osint_check: " + err.Error()), nil
+			}
+			if err := validateOSINTSubjectProvenance(subject, operatorTexts); err != nil {
+				return actool.Errorf("people_osint_check: " + err.Error()), nil
+			}
+			report, err := s.runOSINTCheck(ctx, subject, discover)
 			if err != nil {
 				return actool.Errorf("people_osint_check: " + err.Error()), nil
 			}
 			return jsonResult(report)
 		})
+}
+
+// validateOSINTSubjectProvenance is the server-side backstop for the prompt's
+// "operator-supplied identifiers only" rule. The model may copy identifiers
+// from the task subject/objective, but it cannot expand the research to a new
+// person by inventing a name, email, username, location, or employer.
+func validateOSINTSubjectProvenance(subject osint.Subject, operatorTexts []string) error {
+	supplied := make([]string, 0, len(operatorTexts))
+	for _, text := range operatorTexts {
+		if text = strings.TrimSpace(text); text != "" {
+			supplied = append(supplied, text)
+		}
+	}
+	if len(supplied) == 0 {
+		return fmt.Errorf("operator subject text is unavailable; refusing to check unverified identifiers")
+	}
+	haystack := strings.ToLower(strings.Join(supplied, "\n"))
+	check := func(kind, value string) error {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil
+		}
+		if !strings.Contains(haystack, strings.ToLower(value)) {
+			return fmt.Errorf("%s %q was not explicitly supplied in the task subject/objective; copy identifiers exactly instead of expanding to another person", kind, value)
+		}
+		return nil
+	}
+	if err := check("name", subject.Name); err != nil {
+		return err
+	}
+	if err := check("email", subject.Email); err != nil {
+		return err
+	}
+	for _, username := range subject.Usernames {
+		if err := check("username", username); err != nil {
+			return err
+		}
+	}
+	if err := check("location", subject.Location); err != nil {
+		return err
+	}
+	return check("company", subject.Company)
 }

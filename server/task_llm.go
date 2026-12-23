@@ -862,7 +862,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFocus(t.TaskFocus)
 	if t.TaskFocus == db.TaskFocusPeopleOSINT {
-		wk.AddExtraTool(s.peopleOSINTCheckTool())
+		wk.AddExtraTool(s.peopleOSINTCheckTool(t.Name, t.Description, t.Goal))
 	}
 	wk.SetFindingRecorder(s.taskFindingRecorder())
 	wk.SetTriageClient(s.triageClient()) // advisory dedup on report_finding (nil = off)

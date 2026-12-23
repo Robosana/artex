@@ -197,7 +197,7 @@ func TestRunOSINTCheckRejectsInvalidSubject(t *testing.T) {
 
 func TestPeopleOSINTCheckToolRejectsBadInput(t *testing.T) {
 	s := &Server{}
-	tool := s.peopleOSINTCheckTool()
+	tool := s.peopleOSINTCheckTool("Alice", "alice@example.com", "bad user", "not-an-email")
 	if tool.Name() != peopleOSINTCheckToolName {
 		t.Fatalf("tool name = %q, want %q", tool.Name(), peopleOSINTCheckToolName)
 	}
@@ -216,5 +216,42 @@ func TestPeopleOSINTCheckToolRejectsBadInput(t *testing.T) {
 		if !res.IsError {
 			t.Errorf("input %q: expected a tool error, got %q", input, res.Flatten())
 		}
+	}
+}
+
+func TestOSINTSubjectProvenance(t *testing.T) {
+	operator := []string{
+		"Alice Example",
+		"Research alice@example.com and @alice at Example Corp in Berlin",
+	}
+	valid := osint.Subject{
+		Name: "Alice Example", Email: "alice@example.com", Usernames: []string{"alice"},
+		Location: "Berlin", Company: "Example Corp",
+	}
+	if err := validateOSINTSubjectProvenance(valid, operator); err != nil {
+		t.Fatalf("operator-supplied identifiers were rejected: %v", err)
+	}
+	invalid := []osint.Subject{
+		{Name: "Bob Example"},
+		{Email: "bob@example.com"},
+		{Usernames: []string{"bob"}},
+		{Location: "Paris"},
+		{Company: "Other Corp"},
+	}
+	for _, subject := range invalid {
+		if err := validateOSINTSubjectProvenance(subject, operator); err == nil {
+			t.Errorf("non-operator identifier was accepted: %+v", subject)
+		}
+	}
+}
+
+func TestPeopleOSINTCheckToolRejectsNonOperatorIdentifiers(t *testing.T) {
+	tool := (&Server{}).peopleOSINTCheckTool("Alice Example", "Research alice@example.com")
+	res, err := tool.Call(context.Background(), json.RawMessage(`{"name":"Bob Example"}`), nil)
+	if err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "not explicitly supplied") {
+		t.Fatalf("expected provenance rejection, got %q (isError=%v)", res.Flatten(), res.IsError)
 	}
 }

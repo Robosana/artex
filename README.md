@@ -369,6 +369,21 @@ worker remains confined to the intent it claimed.
   </details>
 - **Task categories, templates, relations and archives** for repeatable engagements.
 
+### People OSINT research
+
+- **A task focus, not a separate scanner.** Choose **People OSINT** in **New task** and supply only
+  identifiers you are authorized to research. The normal planner/worker graph performs the work;
+  code-owned prompts and tool allowlists keep security-assessment tools and context out of the run.
+- **Configured discovery, structured verification.** Workers use `people_osint_check`: its discovery
+  mode calls ARTEX's configured web search, while account checks use documented, unauthenticated
+  public APIs. Raw search hits are leads, not verified accounts. The server rejects tool inputs whose
+  identifiers are not present in the task's operator-supplied subject/objective.
+- **Defensive boundaries.** No logins, bypass, breach corpora, contacting people, or active scanning.
+  Account matches are not proof of identity; the report separates structured public-API observations
+  from contextual leads and records uncertainty.
+- **Optional GitHub token.** `ARTEX_OSINT_GITHUB_TOKEN` raises public-profile rate limits; use a
+  read-only token with no scopes and never commit it.
+
 ### Platform
 
 - **LLM profiles with failover**: Anthropic, OpenAI, OpenAI-compatible relays and keyless Ollama;

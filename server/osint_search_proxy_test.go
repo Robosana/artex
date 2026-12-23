@@ -16,6 +16,8 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/notify"
 )
 
 func readCONNECTStatus(t *testing.T, conn net.Conn, target, authHeader string) (string, *bufio.Reader) {
@@ -61,6 +63,7 @@ func tunneledGET(t *testing.T, conn net.Conn, reader *bufio.Reader) string {
 }
 
 func TestOSINTSearchProxyRestrictsConnectTarget(t *testing.T) {
+	t.Setenv(notify.AllowLocalTargetsEnv, "1")
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	}))
@@ -113,7 +116,34 @@ func TestOSINTSearchProxyRestrictsConnectTarget(t *testing.T) {
 	}
 }
 
+func TestOSINTSearchProxyRefusesPrivateTargetWithoutOptIn(t *testing.T) {
+	t.Setenv(notify.AllowLocalTargetsEnv, "")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "should not be reached")
+	}))
+	t.Cleanup(target.Close)
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(target.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := newOSINTSearchProxyForTarget(context.Background(), host, port, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.Close)
+	conn, err := net.DialTimeout("tcp", proxy.Addr(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	status, _ := readCONNECTStatus(t, conn, net.JoinHostPort(host, port), proxy.authHeader())
+	if !strings.Contains(status, "502") {
+		t.Fatalf("private target CONNECT status = %q, want 502", status)
+	}
+}
+
 func TestOSINTSearchProxyBlocksCrossOriginRedirect(t *testing.T) {
+	t.Setenv(notify.AllowLocalTargetsEnv, "1")
 	var targetHits atomic.Int32
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetHits.Add(1)
@@ -159,6 +189,7 @@ func TestOSINTSearchProxyBlocksCrossOriginRedirect(t *testing.T) {
 }
 
 func TestOSINTSearchProxyChainsThroughHTTPUpstream(t *testing.T) {
+	t.Setenv(notify.AllowLocalTargetsEnv, "1")
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "upstream-ok")
 	}))

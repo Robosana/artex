@@ -200,7 +200,7 @@ function downloadReport(taskId: string, report: string) {
   URL.revokeObjectURL(url);
 }
 
-export function ReportTab({ taskId }: { taskId: string }) {
+export function ReportTab({ taskId, focus }: { taskId: string; focus?: string }) {
   const viewport = React.useRef<HTMLElement>(null);
   const {
     data: report = "",
@@ -208,7 +208,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
     isError,
     refetch,
   } = useQuery({
-    queryKey: ["taskReport", taskId],
+    // Report content varies by task focus, so it must be part of the cache key.
+    queryKey: ["taskReport", taskId, focus],
     queryFn: () => api.report(taskId),
     gcTime: 0,
   });
@@ -221,7 +222,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
     <Card className="@container min-w-0 gap-0 py-0 [--reader-height:clamp(20rem,calc(100dvh-var(--task-header-h,10rem)-10rem),70dvh)]">
       <CardHeader className="flex flex-wrap items-center justify-between gap-3 border-b py-3">
         <CardTitle className="flex items-center gap-2 text-sm">
-          <FileTextIcon className="size-4 shrink-0" /> {t("Penetration test report (Markdown)")}
+          <FileTextIcon className="size-4 shrink-0" />{" "}
+          {focus === "people_osint" ? t("People OSINT report (Markdown)") : t("Penetration test report (Markdown)")}
         </CardTitle>
         <div className="flex flex-wrap items-center gap-1">
           {available && (

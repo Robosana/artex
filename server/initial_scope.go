@@ -206,6 +206,11 @@ func (s *Server) seedInitialOperatorScope(t *Task, goal string, hasCompanyScope 
 	if s == nil || s.m == nil || t == nil || hasCompanyScope {
 		return
 	}
+	// People-OSINT is public-source research, not a network assessment. A URL
+	// mentioned in the research objective must not become task scope.
+	if t.TaskFocus == db.TaskFocusPeopleOSINT {
+		return
+	}
 	as := s.m.Assets()
 	if as == nil {
 		return
